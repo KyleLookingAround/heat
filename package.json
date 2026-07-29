@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:stress": "STRESS=1 vitest run test/entropy.stress.test.ts",
+    "test:stress": "vitest run test/entropy.stress.test.ts",
     "balance": "tsx tools/balance.ts",
     "typecheck": "tsc --noEmit"
   },
