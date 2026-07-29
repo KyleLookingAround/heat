@@ -159,6 +159,17 @@ export interface TickReport {
   etaCarnot: number;
   /** What the engine actually achieved, Demon included. */
   eta: number;
+  /**
+   * Overall plant efficiency: W_gross / Q_in, counting the fuel that went up
+   * the stack and out of the casing as well as the cycle's own losses.
+   *
+   * This is the number that goes the wrong way as you scale a plant up.
+   * Cycle η rises with Th — a hotter boiler against the same condenser really
+   * is a better engine — but past the working fluid's range most of the fire
+   * stops being absorbed at all, and the fraction of burnt fuel that becomes
+   * work collapses. It peaks early and then falls for the rest of the game.
+   */
+  etaPlant: number;
   /** Efficiency the engine would have had without the Demon. */
   etaBase: number;
   wGross: number;

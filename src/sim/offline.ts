@@ -1,7 +1,7 @@
-import { DT_OFFLINE } from './constants.ts';
+import { DT_OFFLINE, SIGMA_SB } from './constants.ts';
 import { tick } from './engine.ts';
 import { addLedger, emptyLedger } from './ledger.ts';
-import { deriveParams } from './params.ts';
+import { deriveParams, type Params } from './params.ts';
 import type { EntropyLedger, GameState } from './types.ts';
 
 export interface OfflineResult {
@@ -20,12 +20,39 @@ export interface OfflineResult {
 const MIN_OFFLINE = 30;
 /** Absolute ceiling on catch-up, seconds. Twelve hours. */
 const MAX_OFFLINE = 12 * 3600;
+/** Hard cap on integrator steps so a stiff plant cannot hang the load. */
+const MAX_STEPS = 40_000;
+/** Never integrate more finely than this offline, however stiff it gets. */
+const MIN_STEP = 0.5;
+
+/**
+ * Largest timestep that still resolves the plant's thermal response.
+ *
+ * Radiative coupling is stiff and gets stiffer the bigger the radiator: the
+ * cold reservoir's time constant is C_c / (dQ_rad/dTc) = C_c / (4·ε·σ·A·Tc³),
+ * which for a late-game plant is a few seconds — far shorter than the 60 s
+ * the design doc suggests for coarse catch-up. Stepping past it does not just
+ * lose accuracy, it flings the reservoir through the sink and craters the
+ * player's plant while they are not even watching. So take the nominal coarse
+ * step only when the plant can actually absorb it.
+ */
+function stableStep(state: GameState, p: Params): number {
+  const { Tc, Th } = state.reservoirs;
+  const kCold = 4 * p.radEmiss * SIGMA_SB * p.aRad * Tc * Tc * Tc;
+  const kHot = 4 * p.radEmiss * SIGMA_SB * p.aCasing * Th * Th * Th + p.throughput;
+  const tauCold = p.Cc / Math.max(1e-6, kCold);
+  const tauHot = p.Ch / Math.max(1e-6, kHot);
+  const tau = Math.min(tauCold, tauHot);
+  return Math.max(MIN_STEP, Math.min(DT_OFFLINE, tau * 0.4));
+}
 
 /**
  * Offline catch-up. Design doc §3 (P3) and §9.
  *
  * There is no closed form for the cooling ODE worth trusting, so this runs the
- * real sim at a coarse 60 s step. Crucially it runs with `offline: true`, which
+ * real sim on coarse steps — 60 s where the plant is slow enough to take it,
+ * shorter where the radiator makes it stiff (see `stableStep`). Crucially it
+ * runs with `offline: true`, which
  * disables fuel harvesting: while you were away you were radiating and burning
  * what was in the tank, and when the tank emptied you stopped. That makes fuel
  * buffer capacity the offline-duration upgrade, rather than bolting a separate
@@ -48,9 +75,11 @@ export function catchUp(state: GameState, nowMs: number): OfflineResult | null {
   let ranDry = false;
   let params = deriveParams(state);
   let sinceRederive = 0;
+  let steps = 0;
 
-  while (simulated < budget) {
-    const dt = Math.min(DT_OFFLINE, budget - simulated);
+  while (simulated < budget && steps < MAX_STEPS) {
+    const dt = Math.min(stableStep(state, params), budget - simulated);
+    steps++;
     const report = tick(state, params, { dt, offline: true });
     addLedger(ledger, report.ledger);
     simulated += dt;
@@ -64,13 +93,15 @@ export function catchUp(state: GameState, nowMs: number): OfflineResult | null {
     if (state.buffers.fuel <= 0 && report.qIn <= 0) {
       ranDry = true;
       // Keep radiating: the plant cools toward sink whether you are here or not.
+      let cooled = 0;
       const remaining = budget - simulated;
-      const coolSteps = Math.min(remaining / DT_OFFLINE, 240);
-      for (let i = 0; i < coolSteps; i++) {
-        const r = tick(state, params, { dt: DT_OFFLINE, offline: true });
+      for (let i = 0; i < 2000 && cooled < remaining; i++) {
+        const step = Math.min(stableStep(state, params), remaining - cooled);
+        const r = tick(state, params, { dt: step, offline: true });
         addLedger(ledger, r.ledger);
+        cooled += step;
       }
-      simulated += coolSteps * DT_OFFLINE;
+      simulated += cooled;
       break;
     }
   }

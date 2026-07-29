@@ -70,6 +70,22 @@ export function trainEfficiency(Th: number, Tc: number, epsIso: number, stages: 
 /** Integrity below this starts costing efficiency and leaking heat (§3.2). */
 export const SIGMA_DEGRADE = 0.3;
 
+/**
+ * Cap a heat transfer so it approaches equilibrium without overshooting it.
+ *
+ * Radiative coupling is stiff: a well-cooled plant can have a thermal time
+ * constant of a few seconds, so the 60 s step used for offline catch-up would
+ * otherwise remove several times more energy than the gap actually contains
+ * and fling the reservoir straight through the sink to the floor. Heat flows
+ * downhill until the two temperatures meet and then stops; clamping at that
+ * point is the correct limit, and because it only ever scales the transfer
+ * down it cannot make any entropy term negative.
+ */
+function approachLimit(qJ: number, T: number, Tsink: number, C: number): number {
+  const maxJ = Math.abs(T - Tsink) * C;
+  return qJ > 0 ? Math.min(qJ, maxJ) : Math.max(qJ, -maxJ);
+}
+
 export interface TickOptions {
   /** Coarse steps skip nothing but are integrated less finely. */
   dt: number;
@@ -140,7 +156,7 @@ export function tick(state: GameState, p: Params, opts: TickOptions): TickReport
   // casing. Without it η would climb toward 1 and the game would be backwards.
   const qCasing = Math.max(0, radiate(p.radEmiss, p.aCasing, res.Th, tSink));
   if (qCasing > 0) {
-    const qCasingJ = qCasing * dt;
+    const qCasingJ = approachLimit(qCasing * dt, res.Th, tSink, p.Ch);
     ledger.casing += qCasingJ * (1 / Math.max(T_FLOOR, tSink) - 1 / Math.max(T_FLOOR, res.Th));
     res.Th = Math.max(T_FLOOR, res.Th - qCasingJ / p.Ch);
     state.run.heatDumped += qCasingJ;
@@ -321,7 +337,7 @@ export function tick(state: GameState, p: Params, opts: TickOptions): TickReport
   // the sink. That is the dead zone, and it is meant to be felt.
   const aCond = p.aRad * split.condenser;
   const qRad = radiate(p.radEmiss, aCond, res.Tc, tSink);
-  const qRadJ = qRad * dt;
+  const qRadJ = approachLimit(qRad * dt, res.Tc, tSink, p.Cc);
   ledger.radiator += qRadJ * (1 / Math.max(T_FLOOR, tSink) - 1 / Math.max(T_FLOOR, res.Tc));
   res.Tc -= qRadJ / p.Cc;
   if (qRadJ > 0) state.run.heatDumped += qRadJ;
@@ -344,7 +360,9 @@ export function tick(state: GameState, p: Params, opts: TickOptions): TickReport
   buf.work = Math.max(0, buf.work + wNet * dt);
   if (wNet > 0) state.progress.lifetimeWork += wNet * dt;
   flags.netNegative = wNet < 0;
-  flags.spiral = wNet < 0 && buf.work < pOverhead * 60;
+  // The plant always runs net-negative for the first seconds while Th climbs
+  // off ambient. A spiral is a failure to recover, not a failure to start.
+  flags.spiral = wNet < 0 && buf.work < pOverhead * 60 && state.run.elapsed > 45;
 
   // ---- Run accounting ---------------------------------------------------
   ledger.total =
@@ -381,6 +399,7 @@ export function tick(state: GameState, p: Params, opts: TickOptions): TickReport
     tcSort,
     etaCarnot,
     eta,
+    etaPlant: qIn > 0 ? wGross / qIn : 0,
     etaBase,
     wGross,
     wNet,
