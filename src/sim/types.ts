@@ -115,6 +115,8 @@ export interface GameState {
 export interface EntropyLedger {
   combustion: number;
   engine: number;
+  /** Hot-side casing losses straight to sink. What stops Th running away. */
+  casing: number;
   radiator: number;
   heatPump: number;
   parasitic: number;
@@ -127,14 +129,20 @@ export interface EntropyLedger {
 /** Everything a tick computed. Rendered, logged, and audited. */
 export interface TickReport {
   dt: number;
-  /** Fuel heat delivered to the hot reservoir, W. */
+  /** Fuel heat released, W. */
   qIn: number;
+  /** Of that, what the working fluid could absorb, W. */
+  qAbsorbed: number;
+  /** And what went up the stack because the fluid is past its range, W. */
+  qStack: number;
   /** Heat drawn from the hot reservoir by the engine, W. */
   qExtracted: number;
   /** Heat rejected by the engine into the cold reservoir, W. */
   qWaste: number;
   /** Net radiator flux out of the cold reservoir, W. Negative means heat in. */
   qRad: number;
+  /** Hot-side casing loss, W. Rises as Th⁴ and eventually eats everything. */
+  qCasing: number;
   /** Heat lifted by the heat pumps, W. */
   qLift: number;
   /** Heat pump rejection temperature, K. */
@@ -169,7 +177,7 @@ export interface TickReport {
   bitsSpent: number;
   bitsDecayed: number;
   bitsErased: number;
-  /** True while the working fluid sits in its latent-heat band. */
+  /** How deep in the latent-heat band the fluid is, 0–1. */
   inPhaseBand: number;
   phaseMultiplier: number;
   /** Cold-exergy manufactured this tick, J. */

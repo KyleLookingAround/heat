@@ -45,7 +45,7 @@ export const FLUIDS: Record<FluidId, Fluid> = {
     ccMult: 1.0,
     Tboil: 373.15,
     latentMult: 2.5,
-    bandWidth: 6,
+    bandWidth: 8,
     throughputMult: 1.0,
     creepMult: 1.0,
     changeover: 0,
@@ -108,29 +108,63 @@ export const FLUIDS: Record<FluidId, Fluid> = {
 export const FLUID_ORDER: FluidId[] = ['water', 'sco2', 'sodium', 'helium'];
 
 /**
- * Latent-heat multiplier on Q_extracted for a hot-side temperature.
+ * Latent-heat multiplier on Q_extracted. Design doc §2.3.
  *
- * Full bonus inside ±width, then a linear shoulder out to ±2·width so the
- * player can see the band slipping away rather than falling off a cliff.
+ * A real cycle changes phase twice — it boils at the hot end and condenses at
+ * the cold end — and either one moves enormously more heat per kelvin than a
+ * sensible-heat-only cycle does. So the band is checked against *both*
+ * reservoirs and the nearer one wins. That is what makes the mechanic land
+ * the way the doc describes it: sodium's 1156 K band is a hot-side target for
+ * the hot path, while water's 373 K and helium's 4.2 K are condenser-side
+ * targets that ambient drift is constantly nudging you off the edge of.
+ *
+ * Full bonus inside ±width, then a linear shoulder out to ±2·width, so you
+ * watch the band slipping rather than falling off a cliff with no warning.
  */
-export function phaseMultiplier(fluid: Fluid, Th: number, widthBonus: number): number {
-  if (fluid.Tboil === null || fluid.latentMult <= 1) return 1;
+export function phaseBand(fluid: Fluid, Th: number, Tc: number, widthBonus: number): number {
+  if (fluid.Tboil === null || fluid.latentMult <= 1) return 0;
   const w = fluid.bandWidth * (1 + widthBonus);
-  if (w <= 0) return 1;
-  const d = Math.abs(Th - fluid.Tboil);
-  if (d <= w) return fluid.latentMult;
-  if (d >= 2 * w) return 1;
-  const t = (2 * w - d) / w;
-  return 1 + (fluid.latentMult - 1) * t;
+  if (w <= 0) return 0;
+  const d = Math.min(Math.abs(Th - fluid.Tboil), Math.abs(Tc - fluid.Tboil));
+  if (d <= w) return 1;
+  if (d >= 2 * w) return 0;
+  return (2 * w - d) / w;
+}
+
+/** Throughput multiplier on Q_extracted inside the band. Design doc §2.3. */
+export function latentThroughput(fluid: Fluid, band: number): number {
+  return 1 + band * (fluid.latentMult - 1);
 }
 
 /**
+ * The band's efficiency payoff, as a fraction of the gap between the current
+ * ε_iso and its cap.
+ *
+ * The design doc gives the band as a multiplier on Q_extracted alone, but at
+ * steady state Q_extracted is pinned by the fuel you burn — so a throughput
+ * bonus on its own just drags Th down toward Tc and *costs* you efficiency.
+ * The mechanic only does what §2.3 wants it to do if it also pays where phase
+ * change actually pays in a real cycle: heat exchanged at constant temperature
+ * raises the mean temperature of heat addition (or lowers that of rejection),
+ * which recovers more of the Carnot limit. So the band buys back part of the
+ * isentropic loss, and that is the reason to chase it.
+ */
+export const LATENT_ISO_RECOVERY = 0.6;
+
+/**
  * How well the fluid works at this hot-side temperature, 0–1.
- * Outside the usable range the engine does not stop, it just gets bad.
+ *
+ * Outside its range the fluid does not politely lose a fraction of its
+ * throughput — it dissociates, or it has not boiled yet. The falloff is
+ * therefore hard enough that pushing Th far past ThMax is pointless rather
+ * than merely inefficient. This is what makes the Act III fluid fork a real
+ * decision instead of a cosmetic one: you cannot run the hot path on steam,
+ * you have to commit to sodium and wear the creep.
  */
 export function rangePenalty(fluid: Fluid, Th: number): number {
   if (Th >= fluid.ThMin && Th <= fluid.ThMax) return 1;
   const over = Th > fluid.ThMax ? Th - fluid.ThMax : fluid.ThMin - Th;
-  const span = Math.max(50, (fluid.ThMax - fluid.ThMin) * 0.35);
-  return Math.max(0.15, 1 - over / span);
+  const span = Math.max(40, (fluid.ThMax - fluid.ThMin) * 0.3);
+  const x = over / span;
+  return 1 / (1 + x * x);
 }

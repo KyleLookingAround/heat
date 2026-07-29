@@ -1,4 +1,5 @@
 import {
+  EPS_ISO_HARD_CAP,
   ETA_HARD_CAP,
   K_B_GAME,
   LN2,
@@ -7,7 +8,7 @@ import {
   bitEntropy,
   landauerEnergy,
 } from './constants.ts';
-import { phaseMultiplier, rangePenalty } from './fluids.ts';
+import { LATENT_ISO_RECOVERY, latentThroughput, phaseBand, rangePenalty } from './fluids.ts';
 import { radiate, type Params } from './params.ts';
 import type { EntropyLedger, GameState, RadiatorSplit, Routing, TickReport } from './types.ts';
 
@@ -35,6 +36,7 @@ function normalise3(r: RadiatorSplit): RadiatorSplit {
 const ZERO_LEDGER: EntropyLedger = {
   combustion: 0,
   engine: 0,
+  casing: 0,
   radiator: 0,
   heatPump: 0,
   parasitic: 0,
@@ -114,20 +116,48 @@ export function tick(state: GameState, p: Params, opts: TickOptions): TickReport
   buf.fuel = Math.max(0, buf.fuel - burn * dt);
 
   const qIn = burn * p.calorific;
-  // Fuel exergy becomes heat in a reservoir at Th. Evaluated before the
-  // reservoir warms, which understates Th and so overstates dS — conservative.
-  ledger.combustion += (qIn * dt) / Math.max(T_FLOOR, res.Th);
-  res.Th += (qIn * dt) / p.Ch;
+  // How much of the fire the working fluid can actually take. Past the top of
+  // its range the fluid has dissociated or boiled dry and simply stops
+  // absorbing — the rest goes up the stack. This is what caps Th, and it is
+  // why the fluid table's "viable Th" column is the real constraint: you
+  // cannot run the hot path on steam, you have to commit to sodium.
+  const absorbFrac = rangePenalty(p.fluid, res.Th);
+  const qAbsorbed = qIn * absorbFrac;
+  const qStack = qIn - qAbsorbed;
+  // Fuel exergy becomes heat: the absorbed part in a reservoir at Th, the rest
+  // straight to sink. Th is read before the reservoir warms, which understates
+  // it and so overstates dS — conservative, in the direction the audit wants.
+  ledger.combustion +=
+    (qAbsorbed * dt) / Math.max(T_FLOOR, res.Th) + (qStack * dt) / Math.max(T_FLOOR, tSink);
+  res.Th += (qAbsorbed * dt) / p.Ch;
+  if (qStack > 0) state.run.heatDumped += qStack * dt;
+
+  // ---- Casing loss ------------------------------------------------------
+  // The hot reservoir is a hot object in a colder universe, so it radiates
+  // whether the engine wants it to or not. This is what puts a ceiling on Th:
+  // the loss climbs as Th⁴ while fuel heat climbs only as fast as you can buy
+  // burners, so past a few thousand kelvin every extra joule goes out of the
+  // casing. Without it η would climb toward 1 and the game would be backwards.
+  const qCasing = Math.max(0, radiate(p.radEmiss, p.aCasing, res.Th, tSink));
+  if (qCasing > 0) {
+    const qCasingJ = qCasing * dt;
+    ledger.casing += qCasingJ * (1 / Math.max(T_FLOOR, tSink) - 1 / Math.max(T_FLOOR, res.Th));
+    res.Th = Math.max(T_FLOOR, res.Th - qCasingJ / p.Ch);
+    state.run.heatDumped += qCasingJ;
+  }
 
   // ---- Extraction -------------------------------------------------------
   const degrade = mat.sigma < SIGMA_DEGRADE ? 0.55 + 0.45 * (mat.sigma / SIGMA_DEGRADE) : 1;
-  const epsIsoEff = p.epsIso * degrade;
-  const phaseMult = phaseMultiplier(p.fluid, res.Th, p.bandBonus);
-  const range = rangePenalty(p.fluid, res.Th);
+  const band = phaseBand(p.fluid, res.Th, res.Tc, p.bandBonus);
+  const phaseMult = latentThroughput(p.fluid, band);
+  // Isothermal phase change recovers part of the isentropic loss — see the
+  // note on LATENT_ISO_RECOVERY. Still hard-capped below unity.
+  const isoInBand = p.epsIso + band * LATENT_ISO_RECOVERY * (p.isoCap - p.epsIso);
+  const epsIsoEff = Math.min(EPS_ISO_HARD_CAP, isoInBand) * degrade;
 
   let qExtracted = 0;
   if (!changingOver && res.Th > res.Tc + 1e-9) {
-    const raw = p.throughput * (res.Th - res.Tc) * phaseMult * range;
+    const raw = p.throughput * (res.Th - res.Tc) * phaseMult;
     // Never draw the hot reservoir below the cold one inside a single step.
     const headroom = ((res.Th - res.Tc) * p.Ch * 0.5) / dt;
     qExtracted = Math.min(raw, headroom);
@@ -320,6 +350,7 @@ export function tick(state: GameState, p: Params, opts: TickOptions): TickReport
   ledger.total =
     ledger.combustion +
     ledger.engine +
+    ledger.casing +
     ledger.radiator +
     ledger.heatPump +
     ledger.parasitic +
@@ -338,9 +369,12 @@ export function tick(state: GameState, p: Params, opts: TickOptions): TickReport
   return {
     dt,
     qIn,
+    qAbsorbed,
+    qStack,
     qExtracted,
     qWaste,
     qRad,
+    qCasing,
     qLift,
     tRej,
     tcPump,
@@ -361,7 +395,7 @@ export function tick(state: GameState, p: Params, opts: TickOptions): TickReport
     bitsSpent,
     bitsDecayed,
     bitsErased,
-    inPhaseBand: phaseMult > 1 ? 1 : 0,
+    inPhaseBand: band,
     phaseMultiplier: phaseMult,
     coldMade,
     dSigmaCreep,

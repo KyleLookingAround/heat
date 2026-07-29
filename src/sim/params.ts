@@ -45,9 +45,16 @@ export interface Params {
   Cc: number;
   /** Radiator area, m², after sink-tier coupling. */
   aRad: number;
+  /**
+   * Hot-side casing area, m². Small, and deliberately not upgradeable: it is
+   * the term that stops Th diverging and therefore the reason η falls.
+   */
+  aCasing: number;
   radEmiss: number;
   /** Isentropic efficiency of a single stage. */
   epsIso: number;
+  /** The ceiling epsIso is approaching. The phase band buys back part of the gap. */
+  isoCap: number;
   /** Combined-cycle stage count. */
   stages: number;
   /** Heat transfer coefficient hot reservoir → engine, W·K⁻¹. */
@@ -139,8 +146,12 @@ export function deriveParams(state: GameState): Params {
     Ch: 2000 * fluid.chMult * Math.pow(1.3, lvl(u, 'hotMass')),
     Cc: 4000 * fluid.ccMult * Math.pow(1.3, lvl(u, 'coldMass')),
     aRad,
+    // Grows with plant size, so scaling up never escapes the ceiling — but
+    // sub-linearly, so scaling up is still worth doing.
+    aCasing: 0.35 * Math.pow(1 + 0.1 * (lvl(u, 'boiler') + lvl(u, 'hotMass')), 0.6) * (1 + 0.25 * (stages - 1)),
     radEmiss: Math.min(0.97, 0.86 + 0.02 * lvl(u, 'coating')),
     epsIso,
+    isoCap,
     stages,
     throughput,
     calorific: calorific / massPenalty,
@@ -153,7 +164,7 @@ export function deriveParams(state: GameState): Params {
     noiseK: (2.6e-5 / (1 + 0.35 * lvl(u, 'shield'))) * (1 - 0.06 * lvl(n, 'quiet')),
     demonWaste: Math.max(1.02, 1.45 - 0.03 * lvl(n, 'sorting') - 0.05 * lvl(s, 'secondDemon')),
     bandBonus: 0.25 * lvl(u, 'bandwidth'),
-    creepK: (5.0e-5 * fluid.creepMult) / (1 + 0.4 * lvl(u, 'alloy')),
+    creepK: (3.0e-4 * fluid.creepMult) / (1 + 0.4 * lvl(u, 'alloy')),
     creepTa: 4000 * (1 + 0.06 * lvl(u, 'alloy')),
     // Each extra stage is another thing to crack (§3.4).
     fatK: (1.2e-4 / (1 + 0.4 * lvl(u, 'alloy'))) * (1 + 0.5 * (stages - 1)),

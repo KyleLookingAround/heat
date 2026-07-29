@@ -5,7 +5,7 @@ import { resetRun } from './state.ts';
 import type { GameState, SinkTier } from './types.ts';
 
 /** Scale reference for the efficiency-work integral, J. */
-const NEGENTROPY_REF = 6.0e8;
+const NEGENTROPY_REF = 1.2e9;
 /** Scale reference for heat dumped to ambient, J. */
 const RATCHET_REF = 4.0e10;
 /** Kelvin of ambient rise at the reference heat dump. */
@@ -109,8 +109,8 @@ export function recurrence(s: GameState): RecurrencePreview {
 export function updateAct(s: GameState): number {
   const p = s.progress;
   let act = 1;
-  if (p.lifetimeWork >= 2.5e6) act = 2;
-  if (p.lifetimeWork >= 2.0e8) act = 3;
+  if (p.lifetimeWork >= 4.5e7) act = 2;
+  if (p.lifetimeWork >= 5.0e8) act = 3;
   if (p.scrams >= 1) act = Math.max(act, 4);
   if (p.sinkTier >= 2 && p.scrams >= 4) act = Math.max(act, 5);
   if (p.sinkTier >= 3 && s.buffers.cold > 0) act = Math.max(act, 6);

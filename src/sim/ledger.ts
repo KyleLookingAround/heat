@@ -27,6 +27,7 @@ export function auditGroups(l: EntropyLedger): AuditGroup[] {
       value: l.engine + l.information + l.parasitic,
       law: 'Carnot bypass is paid for in bits; bits are paid for in dissipation',
     },
+    { id: 'casing', label: 'Casing Loss', value: l.casing, law: 'Q·(1/T_sink − 1/Th), the ceiling on Th' },
     { id: 'radiator', label: 'Radiator', value: l.radiator, law: 'Q·(1/T_sink − 1/Tc), non-negative in both directions' },
     { id: 'heatPump', label: 'Heat Pump', value: l.heatPump, law: 'COP ≤ ε_hp · Tc/(T_rej − Tc) < Carnot COP' },
     { id: 'erasure', label: 'Landauer Erasure', value: l.erasure, law: 'E = N·k_B·Tc·ln2, dumped as heat' },
@@ -52,6 +53,7 @@ export function audit(l: EntropyLedger, eps = AUDIT_EPSILON): Violation[] {
 export function addLedger(acc: EntropyLedger, l: EntropyLedger): void {
   acc.combustion += l.combustion;
   acc.engine += l.engine;
+  acc.casing += l.casing;
   acc.radiator += l.radiator;
   acc.heatPump += l.heatPump;
   acc.parasitic += l.parasitic;
@@ -65,6 +67,7 @@ export function emptyLedger(): EntropyLedger {
   return {
     combustion: 0,
     engine: 0,
+    casing: 0,
     radiator: 0,
     heatPump: 0,
     parasitic: 0,
