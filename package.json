@@ -1,0 +1,23 @@
+{
+  "name": "entropy-engine",
+  "private": true,
+  "version": "0.7.0",
+  "type": "module",
+  "description": "An incremental game where the number you care about most goes the wrong way for the entire game.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:stress": "STRESS=1 vitest run test/entropy.stress.test.ts",
+    "balance": "tsx tools/balance.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7",
+    "vitest": "^2.1.8"
+  }
+}
