@@ -1,76 +1,139 @@
-import { T_AMB_BASE } from './constants.ts';
-import type { GameState } from './types.ts';
+import { BIT_BUDGET_START, COLLISION_MEAN_SEED, EPSILON_START } from './tuning.ts';
+import { ARTIFACTS } from './curation.ts';
+import { EPOCHS, nextEpoch } from './epochs.ts';
+import { epsilonFloor, memoryCarry, omegaFor, startingEngines } from './negentropy.ts';
+import type { EpochId, GameState, Reservoirs } from './types.ts';
 
-export const SAVE_VERSION = 4;
+export const SAVE_VERSION = 1;
+
+/**
+ * The gradient each epoch hands you. Epoch 1's numbers are the spec's §1.1;
+ * later epochs inherit progressively colder, more sluggish remnants, because
+ * the universe is not restocking.
+ */
+export const EPOCH_RESERVOIRS: Record<EpochId, Reservoirs> = {
+  1: { Th: 1.0e4, Tc: 1.0e2, Ch: 1.0e6, Cc: 4.0e7 },
+  2: { Th: 4.0e2, Tc: 8.0e0, Ch: 8.0e6, Cc: 2.0e8 },
+  3: { Th: 1.0e1, Tc: 1.0e0, Ch: 4.0e7, Cc: 1.0e9 },
+  4: { Th: 1.0e0, Tc: 1.0e0, Ch: 1.0e8, Cc: 1.0e9 },
+};
+
+/**
+ * Mass each epoch can drop past a horizon.
+ *
+ * Epoch 1's allowance is deliberately only a fraction of its gate — 1.2e4 of
+ * mass is 1.4e8 of entropy against a 1e9 gate — so the Stellar era is still won
+ * on the engines. From Epoch 2 the allowance carries the epoch past its gate on
+ * its own (1.3e12 → 1.7e24, 1.1e30 → 1.2e60), because by then there is nothing
+ * else left with enough orders of magnitude in it.
+ */
+export const EPOCH_MATTER: Record<EpochId, number> = {
+  1: 1.2e4,
+  2: 1.3e12,
+  3: 1.1e30,
+  4: 0,
+};
 
 export function newGame(): GameState {
   return {
     version: SAVE_VERSION,
-    reservoirs: { Th: T_AMB_BASE, Tc: T_AMB_BASE, Tamb: T_AMB_BASE },
-    buffers: { work: 0, info: 0, fuel: 600, cold: 0 },
-    materials: { sigma: 1, fatigueRef: T_AMB_BASE, fatigueRising: true },
-    controls: {
-      routing: { bank: 1, cool: 0, compute: 0, repair: 0 },
-      radiator: { condenser: 1, heatPump: 0, erasure: 0 },
-      burnRate: 0.5,
-      demonBypass: 0,
-      governor: false,
-      governorSetpoint: 340,
+    reservoirs: { ...EPOCH_RESERVOIRS[1] },
+    currencies: { W: 0, S: 0, S_loc: 0, omega: 0, S_epochStart: 0 },
+    plant: { draw: 1, N: 1, M: 1, epsilon: EPSILON_START, hydrogen: 2.5e12, matter: EPOCH_MATTER[1], infall: 0 },
+    demon: {
+      enabled: false,
+      phase: 'sorting',
+      bits: 0,
+      capacity: 4096,
+      sigma: 260,
+      omegaRate: 900,
+      lambda: 3,
+      erasingLeft: 0,
+      sawLandauer: false,
     },
-    upgrades: {},
-    negentropyTree: {},
-    structureTree: {},
-    run: {
-      elapsed: 0,
-      effWorkIntegral: 0,
-      heatDumped: 0,
-      entropyTotal: 0,
-      peakEta: 0,
-      peakWork: 0,
-    },
+    hole: { M: 0, stored: 0 },
+    curation: { budget: BIT_BUDGET_START, kept: ARTIFACTS.map((a) => a.id), ending: null },
     progress: {
-      act: 1,
-      scrams: 0,
-      recurrences: 0,
-      negentropy: 0,
-      structure: 0,
-      sinkTier: 0,
-      fluid: 'water',
-      changeover: 0,
-      ambRise: 0,
-      lifetimeWork: 0,
-      lifetimeEntropy: 0,
+      epoch: 1,
+      clock: EPOCHS[1].startYear,
+      removed: [],
+      spends: {},
+      tiers: {},
       seen: [],
+      seed: null,
+      universes: 0,
+      nextCollision: COLLISION_MEAN_SEED,
     },
     lastSeen: 0,
   };
 }
 
-/** Reset only what a Scram resets. T_amb, trees and unlocks survive. */
-export function resetRun(state: GameState, keepFuelFraction = 0.25): void {
-  const p = state.progress;
-  state.reservoirs.Th = state.reservoirs.Tamb;
-  state.reservoirs.Tc = state.reservoirs.Tamb;
-  state.buffers.work = 0;
-  state.buffers.info = 0;
-  state.buffers.fuel = Math.max(state.buffers.fuel * keepFuelFraction, 600);
-  state.materials.sigma = 1;
-  state.materials.fatigueRef = state.reservoirs.Tamb;
-  state.materials.fatigueRising = true;
-  state.upgrades = {};
-  state.controls.routing = { bank: 1, cool: 0, compute: 0, repair: 0 };
-  state.controls.radiator = { condenser: 1, heatPump: 0, erasure: 0 };
-  state.controls.demonBypass = 0;
-  state.controls.burnRate = 0.5;
-  state.run = { elapsed: 0, effWorkIntegral: 0, heatDumped: 0, entropyTotal: 0, peakEta: 0, peakWork: 0 };
-  p.changeover = 0;
-  p.fluid = 'water';
+/**
+ * ADVANCE. Design spec §5.1: gated on lifetime entropy, irreversible, and it
+ * deletes mechanics rather than granting any.
+ *
+ * What survives: lifetime entropy, Negentropy, the black hole, and whatever
+ * the Negentropy tree has bought back. Everything else is a new regime.
+ */
+export function advanceEpoch(s: GameState): boolean {
+  const to = nextEpoch(s.progress.epoch);
+  if (to === null) return false;
+  if (s.currencies.S < EPOCHS[to].gate) return false;
+
+  s.currencies.omega += omegaFor(s.currencies.S);
+
+  for (const m of EPOCHS[to].removes) {
+    if (!s.progress.removed.includes(m)) s.progress.removed.push(m);
+  }
+  s.progress.epoch = to;
+  s.progress.clock = Math.max(s.progress.clock, EPOCHS[to].startYear);
+  s.currencies.S_epochStart = s.currencies.S;
+
+  // Work and local entropy do not persist (§1.2).
+  s.currencies.W = 0;
+  s.currencies.S_loc = 0;
+
+  s.reservoirs = { ...EPOCH_RESERVOIRS[to] };
+  s.plant = {
+    draw: 1,
+    N: startingEngines(s),
+    M: 1,
+    epsilon: Math.max(EPSILON_START, epsilonFloor(s)),
+    hydrogen: 0,
+    matter: EPOCH_MATTER[to],
+    infall: 0,
+  };
+  s.progress.tiers = {};
+  s.progress.nextCollision = COLLISION_MEAN_SEED;
+
+  // The demon's buffer carries over only as far as Persistent memory paid for.
+  const carry = memoryCarry(s);
+  s.demon.bits = s.demon.capacity * carry;
+  s.demon.phase = s.demon.bits >= s.demon.capacity ? 'erasing' : 'sorting';
+  s.demon.erasingLeft = s.demon.phase === 'erasing' ? s.demon.bits : 0;
+
+  if (to === 4) {
+    s.curation.budget = BIT_BUDGET_START;
+    s.curation.kept = ARTIFACTS.map((a) => a.id);
+    s.curation.ending = null;
+  }
+  return true;
 }
 
-export function hasSeen(state: GameState, id: string): boolean {
-  return state.progress.seen.includes(id);
+export function hasSeen(s: GameState, id: string): boolean {
+  return s.progress.seen.includes(id);
 }
 
-export function markSeen(state: GameState, id: string): void {
-  if (!state.progress.seen.includes(id)) state.progress.seen.push(id);
+export function markSeen(s: GameState, id: string): void {
+  if (!s.progress.seen.includes(id)) s.progress.seen.push(id);
+}
+
+/** Progress toward the next epoch's gate, 0..1, on a log scale. */
+export function gateProgress(s: GameState): number {
+  const to = nextEpoch(s.progress.epoch);
+  if (to === null) return 1;
+  const gate = EPOCHS[to].gate;
+  if (gate <= 0) return 1;
+  if (s.currencies.S <= 1) return 0;
+  return Math.min(1, Math.log10(s.currencies.S) / Math.log10(gate));
 }

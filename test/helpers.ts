@@ -1,9 +1,8 @@
-import { FLUID_ORDER } from '../src/sim/fluids.ts';
-import { deriveParams, type Params } from '../src/sim/params.ts';
+import { EPOCH_ORDER } from '../src/sim/epochs.ts';
 import { newGame } from '../src/sim/state.ts';
-import type { GameState, SinkTier } from '../src/sim/types.ts';
+import type { EpochId, GameState } from '../src/sim/types.ts';
 
-/** mulberry32 — small, fast, and seeded, so a failing case is reproducible. */
+/** mulberry32 — seeded so a failing case is reproducible. */
 export function rng(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -14,64 +13,59 @@ export function rng(seed: number): () => number {
   };
 }
 
-export function pick<T>(r: () => number, xs: readonly T[]): T {
-  return xs[Math.floor(r() * xs.length) % xs.length];
-}
-
 export function range(r: () => number, lo: number, hi: number): number {
   return lo + r() * (hi - lo);
 }
 
-const UPGRADE_IDS = [
-  'burner', 'feed', 'boiler', 'turbine', 'harvester', 'tank', 'hotMass',
-  'radiator', 'coating', 'coldMass', 'heatPump', 'bandwidth', 'stages',
-  'sorter', 'buffer', 'shield', 'alloy', 'repairRig', 'cryo',
-];
-
-const TREE_IDS = ['polish', 'surface', 'lean', 'calorific', 'flow', 'sorting', 'capacity', 'quiet'];
+export function pick<T>(r: () => number, xs: readonly T[]): T {
+  return xs[Math.floor(r() * xs.length) % xs.length];
+}
 
 /**
- * A deliberately hostile state: temperatures at the edges of what the sim
- * should ever see, arbitrary upgrade levels, arbitrary fluids and sinks.
- * The audit has to hold here, not just in the states a player would reach.
+ * A deliberately hostile state: temperatures at the edges of anything the sim
+ * should ever see, arbitrary plant, arbitrary demon phase, arbitrary epoch.
+ * The entropy invariant has to hold here, not only where a player would go.
  */
 export function randomState(r: () => number): GameState {
   const s = newGame();
-  s.reservoirs.Tamb = range(r, 200, 380);
-  s.reservoirs.Tc = Math.max(0.5, range(r, 1, 900));
-  s.reservoirs.Th = Math.max(0.5, range(r, 1, 2200));
-  s.buffers.work = range(r, 0, 1e9);
-  s.buffers.info = range(r, 0, 5e5);
-  s.buffers.fuel = range(r, 0, 5000);
-  s.buffers.cold = range(r, 0, 1e9);
-  s.materials.sigma = r();
-  s.materials.fatigueRef = range(r, 1, 2000);
-  s.materials.fatigueRising = r() < 0.5;
-  s.progress.fluid = pick(r, FLUID_ORDER);
-  s.progress.sinkTier = Math.floor(r() * 4) as SinkTier;
-  s.progress.act = 1 + Math.floor(r() * 6);
-  for (const id of UPGRADE_IDS) if (r() < 0.7) s.upgrades[id] = Math.floor(r() * 12);
-  for (const id of TREE_IDS) if (r() < 0.4) s.negentropyTree[id] = Math.floor(r() * 8);
-  if (r() < 0.3) s.structureTree['secondDemon'] = Math.floor(r() * 3);
-  if (r() < 0.3) s.structureTree['foundry'] = Math.floor(r() * 4);
-  randomiseControls(s, r);
+  s.progress.epoch = pick(r, EPOCH_ORDER) as EpochId;
+  s.reservoirs.Tc = Math.max(1e-3, range(r, 0.5, 2e3));
+  s.reservoirs.Th = Math.max(1e-3, range(r, 0.5, 4e4));
+  s.reservoirs.Ch = range(r, 1e4, 1e9);
+  s.reservoirs.Cc = range(r, 1e4, 1e10);
+  s.currencies.W = range(r, 0, 1e10);
+  s.currencies.S = range(r, 0, 1e30);
+  s.currencies.S_loc = range(r, 0, 1e11);
+  s.plant.draw = r();
+  s.plant.N = Math.floor(range(r, 0, 4000));
+  s.plant.M = Math.pow(2, Math.floor(range(r, 0, 22)));
+  s.plant.epsilon = range(r, 1e-4, 0.998);
+  s.plant.hydrogen = r() < 0.3 ? 0 : range(r, 0, 1e12);
+  s.plant.matter = r() < 0.3 ? 0 : range(r, 0, 1e20);
+  s.plant.infall = r();
+
+  s.demon.enabled = r() < 0.7;
+  s.demon.capacity = Math.pow(2, Math.floor(range(r, 8, 22)));
+  s.demon.bits = range(r, 0, s.demon.capacity);
+  s.demon.sigma = range(r, 0, 1e5);
+  s.demon.omegaRate = range(r, 1, 1e5);
+  s.demon.lambda = r() < 0.35 ? 0 : range(r, 0, 6);
+  if (r() < 0.4) {
+    s.demon.phase = 'erasing';
+    s.demon.erasingLeft = range(r, 0, s.demon.capacity);
+  }
+
+  if (r() < 0.6) {
+    s.hole.M = range(r, 1, 1e6);
+    s.hole.stored = range(r, 0, 1e-2 * s.hole.M * s.hole.M);
+  }
+  s.curation.budget = range(r, 0, 1e5);
+  for (const id of ['fusion', 'engine', 'throughput', 'quality', 'radiator']) {
+    if (r() < 0.6) s.progress.tiers[id] = Math.floor(range(r, 0, 14));
+  }
   return s;
 }
 
-export function randomiseControls(s: GameState, r: () => number): void {
-  s.controls.routing = { bank: r(), cool: r(), compute: r(), repair: r() };
-  s.controls.radiator = { condenser: r(), heatPump: r(), erasure: r() };
-  s.controls.burnRate = range(r, 0, 12);
-  s.controls.demonBypass = r() < 0.5 ? 0 : r();
-  s.controls.governor = r() < 0.3;
-  s.controls.governorSetpoint = range(r, 200, 500);
-}
-
-export function paramsFor(s: GameState): Params {
-  return deriveParams(s);
-}
-
-/** True if a number is finite and not absurd — catches NaN blow-ups early. */
 export function sane(x: number): boolean {
   return Number.isFinite(x);
 }

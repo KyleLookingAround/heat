@@ -1,214 +1,205 @@
-import type { FluidId } from './fluids.ts';
+export type EpochId = 1 | 2 | 3 | 4;
 
-/** Where W_gross goes. Fractions, normalised to sum to 1 by the sim. */
-export interface Routing {
-  bank: number;
-  cool: number;
-  compute: number;
-  repair: number;
-}
-
-/** How the finite radiator area is divided. Fractions, normalised. */
-export interface RadiatorSplit {
-  condenser: number;
-  heatPump: number;
-  erasure: number;
-}
-
-export type SinkTier = 0 | 1 | 2 | 3;
+/**
+ * Every mechanic the game can contain. Epochs *remove* these — the id set is
+ * how the UI knows which panels to delete, and how the sim knows what to stop
+ * simulating. Design spec §0: each epoch has fewer mechanics than the last.
+ */
+export type MechanicId =
+  | 'fusion'
+  | 'starEngines'
+  | 'radiators'
+  | 'heatEngines'
+  | 'demon'
+  | 'holes'
+  | 'collisions'
+  | 'hawking'
+  | 'production'
+  | 'curation';
 
 export interface Reservoirs {
-  /** Hot reservoir temperature, K. */
+  /** Hot reservoir temperature. */
   Th: number;
-  /** Cold reservoir temperature, K. */
+  /** Cold reservoir temperature, before pollution. */
   Tc: number;
-  /** Ambient. The ratchet. K. */
-  Tamb: number;
+  /** Hot heat capacity. */
+  Ch: number;
+  /** Cold heat capacity. Radiators grow this. */
+  Cc: number;
 }
 
-export interface Buffers {
-  /** Banked Work, J. */
-  work: number;
-  /** Sorted-state buffer, bits. */
-  info: number;
-  /** Fuel units in the tank. */
-  fuel: number;
-  /** Manufactured cold-exergy, J. Act V currency. */
-  cold: number;
+export interface Currencies {
+  /** Work. Spendable, does not survive an epoch. */
+  W: number;
+  /** Lifetime entropy. Monotonic, never resets. The headline number. */
+  S: number;
+  /** Local entropy. A subset of S, viewed as a problem: it warms the sink. */
+  S_loc: number;
+  /** Negentropy. Preserved information, survives everything. */
+  omega: number;
+  /** Entropy banked at the moment the current epoch began. */
+  S_epochStart: number;
 }
 
-export interface Materials {
-  /** Material integrity, 0–1. */
+export interface Plant {
+  /**
+   * Fraction of installed capacity actually drawing heat, 0..1.
+   *
+   * Not in the design spec, and necessary. Every purchase is permanent, so
+   * without a throttle a player who over-buys throughput drains Th onto Tc in
+   * minutes and the run is dead with no way back — engines cannot be sold. The
+   * dial also turns the core loop into the control problem the game wants:
+   * draw below supply and the hot side builds, draw above it and you are
+   * spending the gradient faster than the stars can replace it.
+   */
+  draw: number;
+  /** Engine count. */
+  N: number;
+  /** Throughput multiplier, doubled per tier. */
+  M: number;
+  /** Engine quality, 0 < ε < 1. */
+  epsilon: number;
+  /** Hydrogen remaining for fusion. Epoch 1 only. */
+  hydrogen: number;
+  /**
+   * Mass available to drop into the black hole, this epoch.
+   *
+   * Not in the spec, and the gates do not work without it. §5.1 asks for
+   * 1e9 → 1e24 → 1e60 lifetime entropy, and no arrangement of finite heat
+   * reservoirs reaches those magnitudes — you would need Cc to jump fifteen and
+   * then thirty-six orders of magnitude between epochs for no stated reason.
+   * Bekenstein–Hawking entropy is the answer the physics already gives: S ∝ M²
+   * means a horizon is the highest-entropy thing matter can become, which is
+   * precisely why the real universe's entropy budget is black-hole dominated.
+   * So each epoch has a mass allowance, and dropping it past a horizon is what
+   * carries the score across the orders of magnitude the spec asks for.
+   */
+  matter: number;
+  /** Fraction of infall capacity currently open, 0..1. */
+  infall: number;
+}
+
+/** §3 — the demon is a three-state machine: sorting, erasing, or stalled. */
+export type DemonPhase = 'sorting' | 'erasing' | 'idle';
+
+export interface Demon {
+  enabled: boolean;
+  phase: DemonPhase;
+  /** Bits currently held. */
+  bits: number;
+  /** Buffer capacity in bits. */
+  capacity: number;
+  /** Sort rate, bits per second. */
   sigma: number;
-  /** Reversal detector state for cycle fatigue. */
-  fatigueRef: number;
-  fatigueRising: boolean;
+  /** Erasure rate, bits per second, during a wipe. */
+  omegaRate: number;
+  /** Erasure inefficiency. Upgradeable toward zero, never below it. */
+  lambda: number;
+  /** Bits left to erase in the current wipe. */
+  erasingLeft: number;
+  /** True once the player has been shown the Landauer wall. */
+  sawLandauer: boolean;
 }
 
-/** Player-facing controls. The moment-to-moment game. */
-export interface Controls {
-  routing: Routing;
-  radiator: RadiatorSplit;
-  /** Fuel burn rate, units·s⁻¹. */
-  burnRate: number;
-  /** 0–1: how hard the Demon spends its buffer on Carnot bypass. */
-  demonBypass: number;
-  /** Governor holds ratios and floors. It keeps you alive; it doesn't play well. */
-  governor: boolean;
-  /** Governor's Tc setpoint, K. */
-  governorSetpoint: number;
+export interface BlackHole {
+  /** Mass. Zero means no hole yet. */
+  M: number;
+  /** Entropy deposited into it, in game entropy units. */
+  stored: number;
 }
 
-/** Purchased upgrade levels, keyed by upgrade id. */
-export type Levels = Record<string, number>;
-
-/** Accumulators that decide the value of a Scram. */
-export interface RunStats {
-  /** Seconds of simulated time in this run. */
-  elapsed: number;
-  /** ∫ η · W_gross dt — rewards how well you ran, not how long. */
-  effWorkIntegral: number;
-  /** Total heat delivered to ambient this run, J. Drives the ratchet. */
-  heatDumped: number;
-  /** Total entropy generated this run, J·K⁻¹. */
-  entropyTotal: number;
-  peakEta: number;
-  peakWork: number;
+export interface Curation {
+  /** Bits remaining. Proton decay shrinks this forever. */
+  budget: number;
+  /** Which artifacts are still stored. */
+  kept: string[];
+  /** The artifact that survived, once the run has ended. */
+  ending: string | null;
 }
 
 export interface Progress {
-  act: number;
-  scrams: number;
-  recurrences: number;
-  negentropy: number;
-  structure: number;
-  sinkTier: SinkTier;
-  fluid: FluidId;
-  /** Seconds remaining of fluid changeover downtime. */
-  changeover: number;
-  /** Cumulative T_amb rise since the last Recurrence. Capped. */
-  ambRise: number;
-  /** Work banked across all runs, J. Drives act progression. */
-  lifetimeWork: number;
-  /** Entropy generated across all runs, J·K⁻¹. Never decreases. */
-  lifetimeEntropy: number;
-  /** Ids of one-shot events already seen, for tutorial gating. */
+  epoch: EpochId;
+  /** Cosmic time, years. */
+  clock: number;
+  /** Mechanics removed so far, cumulative. */
+  removed: MechanicId[];
+  /** Negentropy purchases, by id. */
+  spends: Record<string, number>;
+  /** Upgrade tier counts, by id. */
+  tiers: Record<string, number>;
+  /** One-shot events already shown. */
   seen: string[];
+  /** Seed constant carried in from a previous universe, if any. */
+  seed: string | null;
+  /** How many universes have ended before this one. */
+  universes: number;
+  /** Seconds until the next brown dwarf collision. Epoch 2. */
+  nextCollision: number;
 }
 
 export interface GameState {
   version: number;
   reservoirs: Reservoirs;
-  buffers: Buffers;
-  materials: Materials;
-  controls: Controls;
-  upgrades: Levels;
-  negentropyTree: Levels;
-  structureTree: Levels;
-  run: RunStats;
+  currencies: Currencies;
+  plant: Plant;
+  demon: Demon;
+  hole: BlackHole;
+  curation: Curation;
   progress: Progress;
-  /** Wall-clock ms of the last save, for offline catch-up. */
+  /** Wall-clock ms at last save, for the inverted offline calculation. */
   lastSeen: number;
 }
 
-/** Every entropy-producing process in a tick, J·K⁻¹. Individually inspectable. */
-export interface EntropyLedger {
-  combustion: number;
-  engine: number;
-  /** Hot-side casing losses straight to sink. What stops Th running away. */
-  casing: number;
-  radiator: number;
-  heatPump: number;
-  parasitic: number;
-  erasure: number;
-  information: number;
-  leak: number;
-  total: number;
-}
-
-/** Everything a tick computed. Rendered, logged, and audited. */
+/** What one tick did. Rendered, logged and audited. */
 export interface TickReport {
   dt: number;
-  /** Fuel heat released, W. */
-  qIn: number;
-  /** Of that, what the working fluid could absorb, W. */
-  qAbsorbed: number;
-  /** And what went up the stack because the fluid is past its range, W. */
-  qStack: number;
-  /** Heat drawn from the hot reservoir by the engine, W. */
-  qExtracted: number;
-  /** Heat rejected by the engine into the cold reservoir, W. */
-  qWaste: number;
-  /** Net radiator flux out of the cold reservoir, W. Negative means heat in. */
-  qRad: number;
-  /** Hot-side casing loss, W. Rises as Th⁴ and eventually eats everything. */
-  qCasing: number;
-  /** Heat lifted by the heat pumps, W. */
-  qLift: number;
-  /** Heat pump rejection temperature, K. */
-  tRej: number;
-  /**
-   * Cold reservoir temperature at the moment the pump ran, and at the moment
-   * the sorter ran. Tc moves several times inside one tick; the invariants
-   * (COP ≤ Carnot, bits ≤ Landauer) are only checkable against the value that
-   * was actually in force, so the report carries them.
-   */
-  tcPump: number;
-  tcSort: number;
-  /** Carnot limit for the current reservoirs. */
+  /** Heat drawn from the hot reservoir this tick. */
+  dQ: number;
+  /** Heat added to the hot reservoir by fusion. */
+  fusion: number;
+  /** Work gained. */
+  dW: number;
+  /** Entropy generated. Never negative. */
+  dS: number;
   etaCarnot: number;
-  /** What the engine actually achieved, Demon included. */
-  eta: number;
-  /**
-   * Overall plant efficiency: W_gross / Q_in, counting the fuel that went up
-   * the stack and out of the casing as well as the cycle's own losses.
-   *
-   * This is the number that goes the wrong way as you scale a plant up.
-   * Cycle η rises with Th — a hotter boiler against the same condenser really
-   * is a better engine — but past the working fluid's range most of the fire
-   * stops being absorbed at all, and the fraction of burnt fuel that becomes
-   * work collapses. It peaks early and then falls for the rest of the game.
-   */
-  etaPlant: number;
-  /** Efficiency the engine would have had without the Demon. */
-  etaBase: number;
-  wGross: number;
-  wNet: number;
-  /** Per-channel power, W. */
-  pCool: number;
-  pCompute: number;
-  pRepair: number;
-  pBank: number;
-  /** Waste heat each channel put back into the cold reservoir, W. */
-  wasteCool: number;
-  wasteCompute: number;
-  wasteRepair: number;
-  /** Bits created and spent this tick. */
+  etaActual: number;
+  /** Cold temperature after pollution. */
+  TcEffective: number;
+  /** How much of Tc_eff is your own exhaust. */
+  pollution: number;
+  /** Bits sorted, and heat the demon moved cold → hot. */
   bitsSorted: number;
-  bitsSpent: number;
-  bitsDecayed: number;
+  demonHeat: number;
+  /** Bits erased, the energy it cost, and the entropy it made. */
   bitsErased: number;
-  /** How deep in the latent-heat band the fluid is, 0–1. */
-  inPhaseBand: number;
-  phaseMultiplier: number;
-  /** Cold-exergy manufactured this tick, J. */
-  coldMade: number;
-  /** Integrity lost to creep and to fatigue this tick. */
-  dSigmaCreep: number;
-  dSigmaFatigue: number;
-  /** Effective radiative sink temperature, K. */
-  tSink: number;
-  ledger: EntropyLedger;
-  /** Non-fatal conditions worth showing a lamp for. */
+  eraseEnergy: number;
+  eraseEntropy: number;
+  /** Hawking mass loss and the energy it released. */
+  hawkingMass: number;
+  hawkingEnergy: number;
+  /** Entropy returned to S_loc by an evaporating hole. */
+  hawkingReturn: number;
+  /** Mass dropped past the horizon this tick, and the entropy that made. */
+  accreted: number;
+  accretionEntropy: number;
+  /** Bits lost to proton decay. */
+  bitsDecayed: number;
+  /** A collision fired this tick, and what it delivered. */
+  collision: number;
   flags: TickFlags;
 }
 
 export interface TickFlags {
-  netNegative: boolean;
-  spiral: boolean;
-  starved: boolean;
-  integrityLow: boolean;
-  forcedVent: boolean;
-  demonSaturated: boolean;
-  deadZone: boolean;
+  /** The demon is stalled mid-wipe and restoring nothing. */
+  erasing: boolean;
+  /** Hydrogen is gone. */
+  fusionDead: boolean;
+  /** Gradient effectively closed — no work available. */
+  gradientDead: boolean;
+  /** Pollution is now the dominant term in Tc_eff. */
+  pollutionCritical: boolean;
+  /** The hole is small, hot and dumping entropy back at you. */
+  holeEvaporating: boolean;
+  /** Bit budget cannot cover what is stored. */
+  overCommitted: boolean;
 }

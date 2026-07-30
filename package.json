@@ -1,16 +1,15 @@
 {
-  "name": "entropy-engine",
+  "name": "last-gradient",
   "private": true,
   "version": "0.7.0",
   "type": "module",
-  "description": "An incremental game where the number you care about most goes the wrong way for the entire game.",
+  "description": "An incremental game about the heat death of the universe.",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:stress": "vitest run test/entropy.stress.test.ts",
     "balance": "tsx tools/balance.ts",
     "typecheck": "tsc --noEmit"
   },

@@ -1,482 +1,278 @@
 import {
-  EPS_ISO_HARD_CAP,
-  ETA_HARD_CAP,
-  K_B_GAME,
+  DEMON_PHI,
+  K_B,
+  KAPPA,
   LN2,
-  SIGMA_SB,
+  POLLUTION_EXPONENT,
+  PROTON_DECAY_RATE,
   T_FLOOR,
-  bitEntropy,
-  landauerEnergy,
 } from './constants.ts';
-import { LATENT_ISO_RECOVERY, latentThroughput, phaseBand, rangePenalty } from './fluids.ts';
-import { radiate, type Params } from './params.ts';
-import type { EntropyLedger, GameState, RadiatorSplit, Routing, TickReport } from './types.ts';
+import { stepDemon } from './demon.ts';
+import { EPOCHS, mechanicsAt } from './epochs.ts';
+import { ACCRETION_EFFICIENCY, BH_C2, accrete, capacity, evaporate } from './holes.ts';
+import { fusionRate, infallRate } from './upgrades.ts';
+import type { GameState, MechanicId, TickReport } from './types.ts';
 
-function normalise4(r: Routing): Routing {
-  const t = Math.max(0, r.bank) + Math.max(0, r.cool) + Math.max(0, r.compute) + Math.max(0, r.repair);
-  if (t <= 0) return { bank: 1, cool: 0, compute: 0, repair: 0 };
-  return {
-    bank: Math.max(0, r.bank) / t,
-    cool: Math.max(0, r.cool) / t,
-    compute: Math.max(0, r.compute) / t,
-    repair: Math.max(0, r.repair) / t,
-  };
-}
+/** Heat drawn per engine per tick before the throughput multiplier. */
+export const Q0 = 2.0e4;
 
-function normalise3(r: RadiatorSplit): RadiatorSplit {
-  const t = Math.max(0, r.condenser) + Math.max(0, r.heatPump) + Math.max(0, r.erasure);
-  if (t <= 0) return { condenser: 1, heatPump: 0, erasure: 0 };
-  return {
-    condenser: Math.max(0, r.condenser) / t,
-    heatPump: Math.max(0, r.heatPump) / t,
-    erasure: Math.max(0, r.erasure) / t,
-  };
-}
+/** Hawking energy converted to Work at this rate. Epoch 3's whole economy. */
+export const HAWKING_WORK = 0.35;
 
-const ZERO_LEDGER: EntropyLedger = {
-  combustion: 0,
-  engine: 0,
-  casing: 0,
-  radiator: 0,
-  heatPump: 0,
-  parasitic: 0,
-  erasure: 0,
-  information: 0,
-  leak: 0,
-  total: 0,
-};
+/** Radiation carries more entropy than the horizon loses. Schwarzschild ≈ 4/3. */
+export const HAWKING_ENTROPY_GAIN = 1 / 3;
+
+/** Mean seconds between brown dwarf collisions in Epoch 2. §5.4 */
+export const COLLISION_MEAN = 210;
+/** Heat one collision delivers to the hot reservoir. */
+export const COLLISION_HEAT = 2.2e8;
 
 /**
- * Efficiency of an n-stage topping/bottoming train between Th and Tc.
+ * Cold temperature including your own accumulated exhaust. §2.2
  *
- * Each stage spans an equal temperature ratio r = (Tc/Th)^(1/n) and achieves
- * ε_iso of its own Carnot limit; the train composes as the design doc's
- *   η_total = η₁ + η₂ − η₁·η₂
- * generalised to n stages, i.e. 1 − Π(1 − η_i).
- *
- * This is provably ≤ 1 − Tc/Th for ε_iso ≤ 1, and converges to exactly Carnot
- * as n → ∞ with ε_iso = 1. Combined cycle therefore cannot break the audit —
- * it can only claw back more of a limit it never crosses. It pays when Th/Tc
- * is extreme, which is what makes it the hot path's answer to the Demon.
+ * This is the pressure valve of the whole design: sitting idle and letting
+ * S_loc pile up warms the sink you are rejecting into, so efficiency visibly
+ * sags and you have to put the entropy somewhere. That somewhere is §4.
  */
-export function trainEfficiency(Th: number, Tc: number, epsIso: number, stages: number): number {
-  if (Th <= Tc) return 0;
-  const n = Math.max(1, Math.round(stages));
-  const r = Math.pow(Tc / Th, 1 / n);
-  const perStage = epsIso * (1 - r);
-  return 1 - Math.pow(1 - perStage, n);
+export function effectiveTc(s: GameState): number {
+  return s.reservoirs.Tc + KAPPA * Math.pow(Math.max(0, s.currencies.S_loc), POLLUTION_EXPONENT);
 }
 
-/** Integrity below this starts costing efficiency and leaking heat (§3.2). */
-export const SIGMA_DEGRADE = 0.3;
-
-/**
- * Cap a heat transfer so it approaches equilibrium without overshooting it.
- *
- * Radiative coupling is stiff: a well-cooled plant can have a thermal time
- * constant of a few seconds, so the 60 s step used for offline catch-up would
- * otherwise remove several times more energy than the gap actually contains
- * and fling the reservoir straight through the sink to the floor. Heat flows
- * downhill until the two temperatures meet and then stops; clamping at that
- * point is the correct limit, and because it only ever scales the transfer
- * down it cannot make any entropy term negative.
- */
-function approachLimit(qJ: number, T: number, Tsink: number, C: number): number {
-  const maxJ = Math.abs(T - Tsink) * C;
-  return qJ > 0 ? Math.min(qJ, maxJ) : Math.max(qJ, -maxJ);
+function emptyReport(dt: number): TickReport {
+  return {
+    dt,
+    dQ: 0,
+    fusion: 0,
+    dW: 0,
+    dS: 0,
+    etaCarnot: 0,
+    etaActual: 0,
+    TcEffective: 0,
+    pollution: 0,
+    bitsSorted: 0,
+    demonHeat: 0,
+    bitsErased: 0,
+    eraseEnergy: 0,
+    eraseEntropy: 0,
+    hawkingMass: 0,
+    hawkingEnergy: 0,
+    hawkingReturn: 0,
+    accreted: 0,
+    accretionEntropy: 0,
+    bitsDecayed: 0,
+    collision: 0,
+    flags: {
+      erasing: false,
+      fusionDead: false,
+      gradientDead: false,
+      pollutionCritical: false,
+      holeEvaporating: false,
+      overCommitted: false,
+    },
+  };
 }
 
 export interface TickOptions {
-  /** Coarse steps skip nothing but are integrated less finely. */
   dt: number;
-  /** Offline catch-up: no fuel harvesting, you burn what you buffered (§3, P3). */
-  offline?: boolean;
-  /** Purge the Demon buffer this tick. */
-  purge?: boolean;
+  /** Deterministic 0..1 draw, for the Poisson collision process. */
+  random?: () => number;
 }
 
 /**
- * One fixed step of the simulation. Headless, deterministic, no render
- * dependency, no wall-clock reads. Mutates `state` and returns what happened.
+ * One tick. Headless, deterministic given its inputs, no wall-clock reads.
+ *
+ * Entropy bookkeeping is the load-bearing part, so every contribution is
+ * signed and non-negative by construction:
+ *
+ *   engines    ΔQ·(1−ε)·(1/Tc − 1/Th)          zero only for a perfect engine
+ *   fusion     Q/Th                            ordered fuel becoming heat
+ *   sorting    (1−φ)·bits·k·ln2                measurement at φ < 1
+ *   erasure    λ·bits·k·ln2                    overhead above Landauer
+ *   Hawking    ⅓·|ΔS_horizon|                  radiation out-entropies the hole
+ *   decay      bits·k·ln2                      information destroyed
+ *
+ * The demon's two halves deserve a note. Sorting moves heat the wrong way, so
+ * its *thermal* term is negative — but the register now holds that many bits of
+ * random measurement outcome, worth +k·ln2 each, and since the demon only moves
+ * φ < 1 of what a bit licenses, the sum is positive. Erasure then dumps
+ * bits·k·ln2·(1+λ) of thermal entropy while resetting a register worth
+ * bits·k·ln2, netting λ·bits·k·ln2. Drive λ to zero and erasure becomes
+ * entropy-neutral overall while remaining irreducibly k·ln2 per bit in heat.
+ * That is the Landauer limit stated exactly: you can stop wasting, you cannot
+ * stop paying.
  */
-export function tick(state: GameState, p: Params, opts: TickOptions): TickReport {
+export function tick(s: GameState, opts: TickOptions): TickReport {
   const dt = opts.dt;
-  const res = state.reservoirs;
-  const buf = state.buffers;
-  const mat = state.materials;
-  const ctl = state.controls;
+  const r = emptyReport(dt);
+  const live = mechanicsAt(s.progress.epoch);
+  const res = s.reservoirs;
+  const cur = s.currencies;
 
-  const ledger: EntropyLedger = { ...ZERO_LEDGER };
-  const flags = {
-    netNegative: false,
-    spiral: false,
-    starved: false,
-    integrityLow: mat.sigma < SIGMA_DEGRADE,
-    forcedVent: false,
-    demonSaturated: false,
-    deadZone: false,
-  };
+  const TcEff = effectiveTc(s);
+  r.TcEffective = TcEff;
+  r.pollution = TcEff - res.Tc;
+  r.flags.pollutionCritical = r.pollution > res.Tc;
 
-  const routing = normalise4(ctl.routing);
-  const split = normalise3(ctl.radiator);
-  const tSink = p.tSink;
+  // Total entropy, and the part of it that is loose in your own environment.
+  // Anything that falls past a horizon counts toward the score but is not in
+  // the room with you any more, so it cannot warm the sink you reject into.
+  let dS = 0;
+  let dLocal = 0;
 
-  // ---- Fuel -------------------------------------------------------------
-  if (!opts.offline) {
-    buf.fuel = Math.min(p.fuelCap, buf.fuel + p.harvestRate * dt);
-  }
-  const changingOver = state.progress.changeover > 0;
-  const wantBurn = changingOver ? 0 : Math.min(ctl.burnRate, p.maxBurn);
-  const burn = Math.min(wantBurn, buf.fuel / dt);
-  flags.starved = burn < wantBurn - 1e-12;
-  buf.fuel = Math.max(0, buf.fuel - burn * dt);
-
-  const qIn = burn * p.calorific;
-  // How much of the fire the working fluid can actually take. Past the top of
-  // its range the fluid has dissociated or boiled dry and simply stops
-  // absorbing — the rest goes up the stack. This is what caps Th, and it is
-  // why the fluid table's "viable Th" column is the real constraint: you
-  // cannot run the hot path on steam, you have to commit to sodium.
-  const absorbFrac = rangePenalty(p.fluid, res.Th);
-  const qAbsorbed = qIn * absorbFrac;
-  const qStack = qIn - qAbsorbed;
-  // Fuel exergy becomes heat: the absorbed part in a reservoir at Th, the rest
-  // straight to sink. Th is read before the reservoir warms, which understates
-  // it and so overstates dS — conservative, in the direction the audit wants.
-  ledger.combustion +=
-    (qAbsorbed * dt) / Math.max(T_FLOOR, res.Th) + (qStack * dt) / Math.max(T_FLOOR, tSink);
-  res.Th += (qAbsorbed * dt) / p.Ch;
-  if (qStack > 0) state.run.heatDumped += qStack * dt;
-
-  // ---- Casing loss ------------------------------------------------------
-  // The hot reservoir is a hot object in a colder universe, so it radiates
-  // whether the engine wants it to or not. This is what puts a ceiling on Th:
-  // the loss climbs as Th⁴ while fuel heat climbs only as fast as you can buy
-  // burners, so past a few thousand kelvin every extra joule goes out of the
-  // casing. Without it η would climb toward 1 and the game would be backwards.
-  const qCasing = Math.max(0, radiate(p.radEmiss, p.aCasing, res.Th, tSink));
-  if (qCasing > 0) {
-    const qCasingJ = approachLimit(qCasing * dt, res.Th, tSink, p.Ch);
-    ledger.casing += qCasingJ * (1 / Math.max(T_FLOOR, tSink) - 1 / Math.max(T_FLOOR, res.Th));
-    res.Th = Math.max(T_FLOOR, res.Th - qCasingJ / p.Ch);
-    state.run.heatDumped += qCasingJ;
-  }
-
-  // ---- Extraction -------------------------------------------------------
-  const degrade = mat.sigma < SIGMA_DEGRADE ? 0.55 + 0.45 * (mat.sigma / SIGMA_DEGRADE) : 1;
-  const band = phaseBand(p.fluid, res.Th, res.Tc, p.bandBonus);
-  const phaseMult = latentThroughput(p.fluid, band);
-  // Isothermal phase change recovers part of the isentropic loss — see the
-  // note on LATENT_ISO_RECOVERY. Still hard-capped below unity.
-  const isoInBand = p.epsIso + band * LATENT_ISO_RECOVERY * (p.isoCap - p.epsIso);
-  const epsIsoEff = Math.min(EPS_ISO_HARD_CAP, isoInBand) * degrade;
-
-  let qExtracted = 0;
-  if (!changingOver && res.Th > res.Tc + 1e-9) {
-    const raw = p.throughput * (res.Th - res.Tc) * phaseMult;
-    // Never draw the hot reservoir below the cold one inside a single step.
-    const headroom = ((res.Th - res.Tc) * p.Ch * 0.5) / dt;
-    qExtracted = Math.min(raw, headroom);
-  }
-
-  const etaCarnot = res.Th > res.Tc ? 1 - res.Tc / res.Th : 0;
-  const etaBase = trainEfficiency(res.Th, res.Tc, epsIsoEff, p.stages);
-
-  // ---- Maxwell's Demon: an honest cheat ---------------------------------
-  // Bypass beyond Carnot runs a negative entropy balance in the engine term.
-  // We size it by what the buffer can actually pay for, at a markup, so the
-  // deficit is always covered by the information spent. Nothing is fudged.
-  let eta = etaBase;
-  let bitsSpent = 0;
-  const qExtJ = qExtracted * dt;
-  if (ctl.demonBypass > 0 && buf.info > 0 && qExtJ > 0 && etaCarnot > 0) {
-    const affordable = buf.info / p.demonWaste;
-    const dEtaAffordable = (affordable * K_B_GAME * LN2 * res.Tc) / qExtJ;
-    const ceiling = Math.min(ETA_HARD_CAP, etaCarnot + 0.35);
-    const dEtaWanted = Math.max(0, ceiling - etaBase) * ctl.demonBypass;
-    const dEta = Math.min(dEtaWanted, dEtaAffordable);
-    if (dEta > 0) {
-      eta = etaBase + dEta;
-      // Deficit is nonzero only for the part of η that exceeds Carnot.
-      const excess = Math.max(0, eta - Math.max(etaCarnot, etaBase));
-      const deficit = (qExtJ * excess) / res.Tc;
-      bitsSpent = Math.min(buf.info, (deficit / (K_B_GAME * LN2)) * p.demonWaste);
-      buf.info -= bitsSpent;
+  // ---- Fusion: the Stellar era's reason to exist ------------------------
+  if (live.has('fusion')) {
+    const want = fusionRate(s) * dt;
+    const burnt = Math.min(want, s.plant.hydrogen);
+    s.plant.hydrogen = Math.max(0, s.plant.hydrogen - burnt);
+    if (burnt > 0) {
+      res.Th += burnt / res.Ch;
+      const e = burnt / Math.max(T_FLOOR, res.Th);
+      dS += e;
+      dLocal += e;
+      r.fusion = burnt;
     }
-    flags.demonSaturated = dEtaAffordable < dEtaWanted;
-  }
-  eta = Math.max(0, Math.min(ETA_HARD_CAP, eta));
-
-  const wGross = eta * qExtracted;
-  const qWaste = qExtracted - wGross;
-
-  // Engine entropy: -Q_ext/Th + Q_waste/Tc. Negative only when the Demon is
-  // spending, and then only by less than the information term below repays.
-  ledger.engine += -(qExtJ / Math.max(T_FLOOR, res.Th)) + (qWaste * dt) / Math.max(T_FLOOR, res.Tc);
-
-  res.Th -= qExtJ / p.Ch;
-  res.Tc += (qWaste * dt) / p.Cc;
-
-  // ---- Routing ----------------------------------------------------------
-  let rt = routing;
-  if (ctl.governor) rt = applyGovernor(rt, res.Tc, ctl.governorSetpoint);
-
-  const pCool = wGross * rt.cool;
-  const pCompute = wGross * rt.compute;
-  const pRepair = wGross * rt.repair;
-  const pBank = wGross * rt.bank;
-
-  // ---- Cooling: heat pumps against Tc -----------------------------------
-  const aHp = p.aRad * split.heatPump;
-  let tRej = tSink;
-  let qLift = 0;
-  let coldMade = 0;
-  const tcPump = res.Tc;
-  if (pCool > 0) {
-    // The rejection radiator must shed everything the pump moves, and its
-    // temperature floats up to make that happen. Starve it of area and the
-    // COP collapses — this is what makes §3.6 a real decision.
-    const guessRej = aHp > 1e-6 ? Math.pow(Math.pow(tSink, 4) + (pCool * 3) / (p.radEmiss * SIGMA_SB * aHp), 0.25) : tSink + 400;
-    tRej = Math.max(tSink, Math.min(guessRej, tSink + 900));
-    const denom = Math.max(tRej - res.Tc, 0.5);
-    const cop = (p.epsHp * res.Tc) / denom;
-    const wanted = cop * pCool;
-    const maxLift = ((res.Tc - T_FLOOR) * p.Cc) / dt;
-    qLift = Math.max(0, Math.min(wanted, maxLift));
-
-    const qRej = qLift + pCool;
-    ledger.heatPump += -((qLift * dt) / Math.max(T_FLOOR, res.Tc)) + (qRej * dt) / Math.max(T_FLOOR, tRej);
-    res.Tc -= (qLift * dt) / p.Cc;
-    state.run.heatDumped += qRej * dt;
-
-    // Cold-exergy accrues only when you are holding below your passive sink,
-    // i.e. when cold has to be manufactured rather than found (Act V).
-    if (res.Tc < tSink) {
-      coldMade = p.coldEff * qLift * (tSink / Math.max(T_FLOOR, res.Tc) - 1) * dt;
-      buf.cold += coldMade;
-    }
-  }
-  flags.deadZone = res.Tc > tSink && res.Tc - tSink < 12 && qWaste > 0;
-
-  // ---- Compute: sorting fills the buffer --------------------------------
-  // Bits created are bounded by the Landauer content of the energy dissipated,
-  // times a sorter efficiency < 1. That bound is what keeps the pair
-  // (parasitic + information) non-negative.
-  let bitsSorted = 0;
-  const tcSort = res.Tc;
-  if (pCompute > 0) {
-    const perBit = K_B_GAME * res.Tc * LN2;
-    bitsSorted = perBit > 0 ? (p.epsSort * pCompute * dt) / perBit : 0;
-    const room = Math.max(0, p.infoCap - buf.info);
-    bitsSorted = Math.min(bitsSorted, room);
-    buf.info += bitsSorted;
+    r.flags.fusionDead = s.plant.hydrogen <= 0;
   }
 
-  // ---- Repair -----------------------------------------------------------
-  if (pRepair > 0) {
-    mat.sigma = Math.min(1, mat.sigma + p.repairEff * pRepair * dt);
-  }
-
-  // ---- Parasitic heat ---------------------------------------------------
-  // Compute, repair and the standing plant load all end up as heat in the
-  // cold reservoir. This is Q_parasitic in §2.2 and the engine of the spiral.
-  const pOverhead = p.overhead;
-  const wasteCompute = pCompute;
-  const wasteRepair = pRepair * 0.35;
-  const parasiticW = wasteCompute + wasteRepair + pOverhead;
-  ledger.parasitic += (parasiticW * dt) / Math.max(T_FLOOR, res.Tc);
-  res.Tc += (parasiticW * dt) / p.Cc;
-
-  // Flow leaks once the hardware is compromised (§3.2). Only ever down the
-  // gradient: extraction and parasitics can push Tc past Th inside a step,
-  // and a leak that ran uphill would be a free entropy decrease.
-  if (mat.sigma < SIGMA_DEGRADE && res.Th > res.Tc) {
-    const leakW = (1 - mat.sigma / SIGMA_DEGRADE) * 0.12 * Math.max(0, qExtracted);
-    if (leakW > 0) {
-      ledger.leak += leakW * dt * (1 / Math.max(T_FLOOR, res.Tc) - 1 / Math.max(T_FLOOR, res.Th));
-      res.Th -= (leakW * dt) / p.Ch;
-      res.Tc += (leakW * dt) / p.Cc;
+  // ---- Brown dwarf collisions: sparse, punctuated, a windfall ----------
+  if (live.has('collisions')) {
+    s.progress.nextCollision -= dt;
+    if (s.progress.nextCollision <= 0) {
+      const heat = COLLISION_HEAT * Math.pow(1.6, s.progress.spends['collisionRate'] ?? 0);
+      res.Th += heat / res.Ch;
+      const e = heat / Math.max(T_FLOOR, res.Th);
+      dS += e;
+      dLocal += e;
+      r.collision = heat;
+      const u = opts.random ? opts.random() : 0.5;
+      // Exponential inter-arrival, so the wait is memoryless and genuinely lonely.
+      s.progress.nextCollision = -Math.log(Math.max(1e-9, u)) * COLLISION_MEAN;
     }
   }
 
-  // ---- Information decay ------------------------------------------------
-  // dI/dt = -k · Tc · I. Hot running erases the buffer whether you like it
-  // or not: the Demon is a cold-path weapon for two reinforcing reasons.
-  let bitsDecayed = 0;
-  if (buf.info > 0) {
-    const keep = Math.exp(-p.noiseK * res.Tc * dt);
-    bitsDecayed = buf.info * (1 - keep);
-    buf.info -= bitsDecayed;
+  // ---- The demon --------------------------------------------------------
+  if (live.has('demon')) {
+    const step = stepDemon(s, dt, TcEff, res.Th);
+    r.bitsSorted = step.bitsSorted;
+    r.demonHeat = step.heatMoved;
+    r.bitsErased = step.bitsErased;
+    r.eraseEnergy = step.energySpent;
+    r.flags.erasing = step.erasing;
+
+    if (step.heatMoved > 0) {
+      // Heat back up the gradient, and the register that paid for it.
+      res.Tc = Math.max(T_FLOOR, res.Tc - step.heatMoved / res.Cc);
+      res.Th += step.heatMoved / res.Ch;
+      const e = (1 - DEMON_PHI) * step.bitsSorted * K_B * LN2;
+      dS += e;
+      dLocal += e;
+    }
+    if (step.bitsErased > 0) {
+      // The Landauer heat lands in the cold reservoir immediately.
+      res.Tc += step.energySpent / res.Cc;
+      r.eraseEntropy = step.bitsErased * K_B * LN2;
+      const e = Math.max(0, s.demon.lambda) * step.bitsErased * K_B * LN2;
+      dS += e;
+      dLocal += e;
+    }
+    if (step.hitLandauer) s.demon.sawLandauer = true;
   }
 
-  // ---- Landauer erasure -------------------------------------------------
-  let bitsErased = 0;
-  if (opts.purge && buf.info > 0) {
-    bitsErased = buf.info;
-    buf.info = 0;
-    const energy = landauerEnergy(bitsErased, res.Tc);
-    // A dedicated cold-plate radiator can dump some of it straight to sink;
-    // whatever it cannot handle lands in Tc immediately, as it should.
-    const aEr = p.aRad * split.erasure;
-    const directCap = Math.max(0, radiate(p.radEmiss, aEr, res.Tc, tSink)) * dt;
-    const direct = Math.min(energy, directCap);
-    const intoTc = energy - direct;
-    ledger.erasure += direct / Math.max(T_FLOOR, tSink) + intoTc / Math.max(T_FLOOR, res.Tc);
-    res.Tc += intoTc / p.Cc;
-    state.run.heatDumped += direct;
+  // ---- Heat engines -----------------------------------------------------
+  if (live.has('heatEngines') && res.Th > TcEff) {
+    const etaCarnot = 1 - TcEff / res.Th;
+    const draw = Math.min(1, Math.max(0, s.plant.draw));
+    const dQwanted = draw * s.plant.N * Q0 * s.plant.M * dt;
+    // Never draw the hot side below the cold side inside one step.
+    const headroom = Math.max(0, (res.Th - TcEff) * res.Ch * 0.5);
+    const dQ = Math.min(dQwanted, headroom);
+    const eta = s.plant.epsilon * etaCarnot;
+    const dW = eta * dQ;
+
+    r.etaCarnot = etaCarnot;
+    r.etaActual = eta;
+    r.dQ = dQ;
+    r.dW = dW;
+
+    // ΔQ(1−ε)(1/Tc − 1/Th), which is the §2.1 expression simplified. Evaluated
+    // at the temperatures the heat was actually drawn and rejected at, before
+    // the reservoirs move — using the post-update Th understates it.
+    const e =
+      dQ * (1 - s.plant.epsilon) * (1 / Math.max(T_FLOOR, TcEff) - 1 / Math.max(T_FLOOR, res.Th));
+    dS += e;
+    dLocal += e;
+
+    cur.W += dW;
+    res.Th -= dQ / res.Ch;
+    res.Tc += (dQ - dW) / res.Cc;
+  } else if (live.has('heatEngines')) {
+    r.flags.gradientDead = true;
   }
 
-  // Information is negentropy: S_info = -k_B·ln2·I. Sorting drives this
-  // negative and the parasitic term pays for it; spending, decay and erasure
-  // all drive it positive.
-  const dInfo = bitsSorted - bitsSpent - bitsDecayed - bitsErased;
-  ledger.information += -bitEntropy(dInfo);
+  // ---- Accretion: mass in ----------------------------------------------
+  if (live.has('holes') && s.plant.matter > 0) {
+    const open = Math.min(1, Math.max(0, s.plant.infall));
+    const acc = accrete(s, open * infallRate(s) * dt);
+    r.accreted = acc.dM;
+    r.accretionEntropy = acc.entropy;
+    // Score only. It is on the far side of a horizon; it is not your problem.
+    dS += acc.entropy;
 
-  // ---- Condenser --------------------------------------------------------
-  // (Tc⁴ − T_sink⁴) is load-bearing: cooling genuinely approaches zero near
-  // the sink. That is the dead zone, and it is meant to be felt.
-  const aCond = p.aRad * split.condenser;
-  const qRad = radiate(p.radEmiss, aCond, res.Tc, tSink);
-  const qRadJ = approachLimit(qRad * dt, res.Tc, tSink, p.Cc);
-  ledger.radiator += qRadJ * (1 / Math.max(T_FLOOR, tSink) - 1 / Math.max(T_FLOOR, res.Tc));
-  res.Tc -= qRadJ / p.Cc;
-  if (qRadJ > 0) state.run.heatDumped += qRadJ;
+    if (live.has('hawking') && acc.dM > 0) {
+      // §4.3, the reversal: the hole you spent two epochs fearing is now the
+      // only thing generating power, and it pays on the way in.
+      const energy = acc.dM * BH_C2 * ACCRETION_EFFICIENCY;
+      cur.W += energy;
+      r.dW += energy;
+      r.hawkingEnergy += energy;
+    }
+  }
 
-  // ---- Integrity --------------------------------------------------------
-  const dSigmaCreep = p.creepK * Math.exp(-p.creepTa / Math.max(T_FLOOR, res.Th)) * dt;
-  mat.sigma = Math.max(0, mat.sigma - dSigmaCreep);
-  const dSigmaFatigue = accrueFatigue(state, p, res.Th);
+  // ---- Black holes: radiation out --------------------------------------
+  if (live.has('holes') && s.hole.M > 0) {
+    const before = capacity(s.hole);
+    const ev = evaporate(s, dt);
+    r.hawkingMass = ev.dM;
+    r.hawkingEnergy = ev.energy;
+    r.hawkingReturn = ev.returned;
+    const lost = Math.max(0, before - capacity(s.hole));
+    const e = HAWKING_ENTROPY_GAIN * lost;
+    dS += e;
+    // Radiation comes back out into your environment, unlike what fell in.
+    dLocal += e;
+    r.flags.holeEvaporating = ev.dM > 0 && s.hole.M > 0;
 
+    if (live.has('hawking')) {
+      // §4.3, the reversal: the mechanic you feared is now the only economy.
+      cur.W += ev.energy * HAWKING_WORK;
+      r.dW += ev.energy * HAWKING_WORK;
+    } else if (ev.energy > 0) {
+      // Before Epoch 3 it is simply more waste heat, arriving uninvited.
+      res.Tc += ev.energy / res.Cc;
+    }
+  }
+
+  // ---- Proton decay -----------------------------------------------------
+  if (live.has('curation')) {
+    const lost = s.curation.budget * PROTON_DECAY_RATE * dt;
+    s.curation.budget = Math.max(0, s.curation.budget - lost);
+    r.bitsDecayed = lost;
+    dS += lost * K_B * LN2;
+    dLocal += lost * K_B * LN2;
+  }
+
+  // ---- Commit -----------------------------------------------------------
   res.Th = Math.max(T_FLOOR, res.Th);
   res.Tc = Math.max(T_FLOOR, res.Tc);
+  r.dS = dS;
+  cur.S += dS;
+  cur.S_loc += Math.min(dLocal, dS);
+  s.progress.clock += EPOCHS[s.progress.epoch].tickYears;
 
-  if (mat.sigma <= 0) {
-    flags.forcedVent = true;
-    emergencyVent(state, p);
-  }
-
-  // ---- Banking ----------------------------------------------------------
-  const wNet = pBank - pOverhead;
-  buf.work = Math.max(0, buf.work + wNet * dt);
-  if (wNet > 0) state.progress.lifetimeWork += wNet * dt;
-  flags.netNegative = wNet < 0;
-  // The plant always runs net-negative for the first seconds while Th climbs
-  // off ambient. A spiral is a failure to recover, not a failure to start.
-  flags.spiral = wNet < 0 && buf.work < pOverhead * 60 && state.run.elapsed > 45;
-
-  // ---- Run accounting ---------------------------------------------------
-  ledger.total =
-    ledger.combustion +
-    ledger.engine +
-    ledger.casing +
-    ledger.radiator +
-    ledger.heatPump +
-    ledger.parasitic +
-    ledger.erasure +
-    ledger.information +
-    ledger.leak;
-
-  state.run.elapsed += dt;
-  state.run.effWorkIntegral += eta * wGross * dt;
-  state.run.entropyTotal += ledger.total;
-  state.progress.lifetimeEntropy += ledger.total;
-  if (eta > state.run.peakEta) state.run.peakEta = eta;
-  if (wGross > state.run.peakWork) state.run.peakWork = wGross;
-  if (changingOver) state.progress.changeover = Math.max(0, state.progress.changeover - dt);
-
-  return {
-    dt,
-    qIn,
-    qAbsorbed,
-    qStack,
-    qExtracted,
-    qWaste,
-    qRad,
-    qCasing,
-    qLift,
-    tRej,
-    tcPump,
-    tcSort,
-    etaCarnot,
-    eta,
-    etaPlant: qIn > 0 ? wGross / qIn : 0,
-    etaBase,
-    wGross,
-    wNet,
-    pCool,
-    pCompute,
-    pRepair,
-    pBank,
-    wasteCool: pCool,
-    wasteCompute,
-    wasteRepair,
-    bitsSorted,
-    bitsSpent,
-    bitsDecayed,
-    bitsErased,
-    inPhaseBand: band,
-    phaseMultiplier: phaseMult,
-    coldMade,
-    dSigmaCreep,
-    dSigmaFatigue,
-    tSink,
-    ledger,
-    flags,
-  };
+  return r;
 }
 
-/**
- * Cycle fatigue via a reversal detector — a stripped-down rainflow count.
- * Fatigue accrues on thermal *excursions*, not on running hot, which is what
- * puts the Demon's burst/purge rhythm and the material system into genuine
- * tension instead of parallel trees (§3.2).
- */
-function accrueFatigue(state: GameState, p: Params, Th: number): number {
-  const mat = state.materials;
-  const rising = Th > mat.fatigueRef;
-  if (mat.fatigueRising === rising) {
-    if (rising ? Th > mat.fatigueRef : Th < mat.fatigueRef) mat.fatigueRef = Th;
-    return 0;
-  }
-  const swing = Math.abs(Th - mat.fatigueRef);
-  mat.fatigueRising = rising;
-  if (swing < 2) return 0;
-  const damage = p.fatK * Math.pow(swing / 150, 3);
-  mat.fatigueRef = Th;
-  mat.sigma = Math.max(0, mat.sigma - damage);
-  return damage;
-}
-
-/**
- * Emergency vent. Dumps the hot reservoir to the sink instantly.
- * Lose the run's momentum, keep the run (§3.1).
- */
-export function emergencyVent(state: GameState, p: Params): void {
-  const res = state.reservoirs;
-  const target = Math.max(p.tSink, res.Tc);
-  const dumped = Math.max(0, (res.Th - target) * p.Ch);
-  state.run.heatDumped += dumped;
-  // The dump is irreversible: heat leaves at Th and arrives at the sink.
-  state.run.entropyTotal += dumped * (1 / Math.max(T_FLOOR, p.tSink) - 1 / Math.max(T_FLOOR, res.Th));
-  res.Th = target;
-  state.materials.fatigueRef = target;
-}
-
-/**
- * The governor holds ratios and floors. It cannot chase a phase band or time
- * a purge — it keeps you alive while you are away, it does not play for you.
- */
-function applyGovernor(r: Routing, Tc: number, setpoint: number): Routing {
-  if (Tc <= setpoint) return r;
-  const urgency = Math.min(0.75, (Tc - setpoint) / 120);
-  const floor = Math.max(r.cool, urgency);
-  const rest = 1 - floor;
-  const others = r.bank + r.compute + r.repair;
-  if (others <= 0) return { bank: rest, cool: floor, compute: 0, repair: 0 };
-  return {
-    bank: (r.bank / others) * rest,
-    cool: floor,
-    compute: (r.compute / others) * rest,
-    repair: (r.repair / others) * rest,
-  };
+/** Which mechanics are live right now. Convenience for the UI. */
+export function liveMechanics(s: GameState): Set<MechanicId> {
+  return mechanicsAt(s.progress.epoch);
 }

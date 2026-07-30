@@ -1,40 +1,14 @@
-import { SAVE_VERSION, newGame } from './state.ts';
-import type { GameState } from './types.ts';
+import { newGame, SAVE_VERSION } from './state.ts';
+import type { EpochId, GameState } from './types.ts';
 
-export const STORAGE_KEY = 'entropy-engine.save';
+export const STORAGE_KEY = 'last-gradient.save';
 
-/**
- * Saves are plain JSON, schema-versioned, and deliberately legible. A player
- * who wants to open their own save and poke at it should be able to (§9).
- */
 type Migration = (raw: Record<string, unknown>) => Record<string, unknown>;
 
-const MIGRATIONS: Record<number, Migration> = {
-  // v1 → v2: the radiator became a contended resource with an explicit split.
-  1: (raw) => {
-    const controls = (raw.controls ?? {}) as Record<string, unknown>;
-    controls.radiator ??= { condenser: 1, heatPump: 0, erasure: 0 };
-    raw.controls = controls;
-    return raw;
-  },
-  // v2 → v3: act progression moved off elapsed time onto lifetime work.
-  2: (raw) => {
-    const progress = (raw.progress ?? {}) as Record<string, unknown>;
-    progress.lifetimeWork ??= 0;
-    progress.lifetimeEntropy ??= 0;
-    raw.progress = progress;
-    return raw;
-  },
-  // v3 → v4: cold-exergy became a first-class currency for Act V.
-  3: (raw) => {
-    const buffers = (raw.buffers ?? {}) as Record<string, unknown>;
-    buffers.cold ??= 0;
-    raw.buffers = buffers;
-    return raw;
-  },
-};
+/** No migrations yet — the hook exists so the first schema change is cheap. */
+const MIGRATIONS: Record<number, Migration> = {};
 
-/** Fill in anything a hand-edited or partial save left out, without clobbering. */
+/** Fill gaps from the template without clobbering anything the save had. */
 function reconcile(target: unknown, template: unknown): unknown {
   if (template === null || typeof template !== 'object') {
     return target === undefined || target === null ? template : target;
@@ -45,8 +19,6 @@ function reconcile(target: unknown, template: unknown): unknown {
   for (const [k, v] of Object.entries(template as Record<string, unknown>)) {
     out[k] = reconcile(src[k], v);
   }
-  // Keep unknown keys: a save written by a newer build should survive a
-  // downgrade rather than silently lose data.
   for (const [k, v] of Object.entries(src)) if (!(k in out)) out[k] = v;
   return out;
 }
@@ -68,16 +40,45 @@ export function migrate(raw: Record<string, unknown>): GameState {
 
 /** Clamp anything a hand-edited save could have made non-physical. */
 export function sanitise(s: GameState): GameState {
-  const finite = (x: number, fallback: number) => (Number.isFinite(x) ? x : fallback);
-  s.reservoirs.Tamb = Math.max(1, finite(s.reservoirs.Tamb, 288.15));
-  s.reservoirs.Th = Math.max(0.05, finite(s.reservoirs.Th, s.reservoirs.Tamb));
-  s.reservoirs.Tc = Math.max(0.05, finite(s.reservoirs.Tc, s.reservoirs.Tamb));
-  s.buffers.work = Math.max(0, finite(s.buffers.work, 0));
-  s.buffers.info = Math.max(0, finite(s.buffers.info, 0));
-  s.buffers.fuel = Math.max(0, finite(s.buffers.fuel, 0));
-  s.buffers.cold = Math.max(0, finite(s.buffers.cold, 0));
-  s.materials.sigma = Math.min(1, Math.max(0, finite(s.materials.sigma, 1)));
-  s.progress.sinkTier = Math.min(3, Math.max(0, Math.round(finite(s.progress.sinkTier, 0)))) as GameState['progress']['sinkTier'];
+  const ok = (x: number, fallback: number) => (Number.isFinite(x) ? x : fallback);
+  const r = s.reservoirs;
+  r.Th = Math.max(1e-6, ok(r.Th, 1e4));
+  r.Tc = Math.max(1e-6, ok(r.Tc, 1e2));
+  r.Ch = Math.max(1, ok(r.Ch, 1e6));
+  r.Cc = Math.max(1, ok(r.Cc, 4e7));
+
+  const c = s.currencies;
+  c.W = Math.max(0, ok(c.W, 0));
+  c.S = Math.max(0, ok(c.S, 0));
+  c.S_loc = Math.max(0, ok(c.S_loc, 0));
+  c.omega = Math.max(0, Math.floor(ok(c.omega, 0)));
+
+  s.plant.draw = Math.min(1, Math.max(0, ok(s.plant.draw, 1)));
+  s.plant.N = Math.max(0, Math.floor(ok(s.plant.N, 1)));
+  s.plant.M = Math.max(1, ok(s.plant.M, 1));
+  // ε is strictly inside (0, 1). A save claiming otherwise is claiming a
+  // perfect engine, which would generate no entropy and end the game.
+  s.plant.epsilon = Math.min(0.999, Math.max(1e-6, ok(s.plant.epsilon, 0.04)));
+  s.plant.hydrogen = Math.max(0, ok(s.plant.hydrogen, 0));
+  s.plant.matter = Math.max(0, ok(s.plant.matter, 0));
+  s.plant.infall = Math.min(1, Math.max(0, ok(s.plant.infall, 0)));
+
+  s.demon.bits = Math.max(0, ok(s.demon.bits, 0));
+  s.demon.capacity = Math.max(1, ok(s.demon.capacity, 4096));
+  s.demon.sigma = Math.max(0, ok(s.demon.sigma, 260));
+  s.demon.omegaRate = Math.max(1e-6, ok(s.demon.omegaRate, 900));
+  // λ is the Landauer overhead. It can reach zero. It cannot go below it.
+  s.demon.lambda = Math.max(0, ok(s.demon.lambda, 3));
+  s.demon.erasingLeft = Math.max(0, ok(s.demon.erasingLeft, 0));
+
+  s.hole.M = Math.max(0, ok(s.hole.M, 0));
+  s.hole.stored = Math.max(0, ok(s.hole.stored, 0));
+
+  s.curation.budget = Math.max(0, ok(s.curation.budget, 65536));
+
+  const e = Math.round(ok(s.progress.epoch as number, 1));
+  s.progress.epoch = Math.min(4, Math.max(1, e)) as EpochId;
+  s.progress.clock = Math.max(0, ok(s.progress.clock, 1e6));
   return s;
 }
 
@@ -100,7 +101,7 @@ export function save(s: GameState, now: number, storage: Storage): void {
     storage.setItem(STORAGE_KEY, serialise(s, now));
     s.lastSeen = now;
   } catch {
-    /* quota or private mode: the run continues, it just will not persist */
+    /* quota or private mode; the run continues, it just will not persist */
   }
 }
 

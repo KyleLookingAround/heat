@@ -1,23 +1,22 @@
 import { DT } from './constants.ts';
-import { emergencyVent, tick } from './engine.ts';
-import { addLedger, emptyLedger } from './ledger.ts';
+import { ARTIFACTS, artifactById, forget, resolveEnding, applySeed } from './curation.ts';
+import { effectiveTc, liveMechanics, tick } from './engine.ts';
+import { EPOCHS, MECHANIC_LABELS } from './epochs.ts';
+import { deposit, feed } from './holes.ts';
+import { buySpend, previewAdvance } from './negentropy.ts';
 import { catchUp, type OfflineResult } from './offline.ts';
-import { deriveParams, type Params } from './params.ts';
-import { climbSink, recurrence, scram, swapFluid, updateAct } from './prestige.ts';
 import { load, save } from './save.ts';
-import { markSeen, newGame } from './state.ts';
-import { buyNegentropy, buyStructure } from './trees.ts';
-import { buyUpgrade } from './upgrades.ts';
-import type { EntropyLedger, GameState, TickReport } from './types.ts';
-import type { FluidId } from './fluids.ts';
+import { advanceEpoch, markSeen, newGame } from './state.ts';
+import { DEMON_UNLOCK_WORK, HOLE_UNLOCK_WORK } from './tuning.ts';
+import { buy } from './upgrades.ts';
+import type { GameState, MechanicId, TickReport } from './types.ts';
 
 export interface LogEntry {
-  t: number;
   text: string;
-  kind: 'info' | 'warn' | 'alarm' | 'good';
+  kind: 'info' | 'warn' | 'loss' | 'gain';
 }
 
-/** A fixed-length ring of samples for the scope and the strip charts. */
+/** Fixed-length ring for the strip charts. */
 export class Ring {
   private buf: Float64Array;
   private idx = 0;
@@ -30,7 +29,6 @@ export class Ring {
     this.idx = (this.idx + 1) % this.size;
     if (this.filled < this.size) this.filled++;
   }
-  /** Oldest-to-newest. */
   forEach(fn: (v: number, i: number, n: number) => void): void {
     const n = this.filled;
     const start = (this.idx - n + this.size) % this.size;
@@ -46,38 +44,52 @@ export class Ring {
     });
     return m === -Infinity ? 0 : m;
   }
+  min(): number {
+    let m = Infinity;
+    this.forEach((v) => {
+      if (v < m) m = v;
+    });
+    return m === Infinity ? 0 : m;
+  }
 }
 
-const HISTORY = 600;
+const HISTORY = 240;
+
+/** mulberry32 — seeded, so collisions are reproducible across a reload. */
+function makeRandom(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
 /**
- * Owns the simulation clock. The sim itself is headless and deterministic;
- * this is the only place that knows about wall time, and even here render is
- * fully decoupled — `step` runs whole fixed timesteps and nothing else.
+ * Owns the clock. The sim itself is headless and never reads wall time; this
+ * is the only place that does, and rendering is fully decoupled from it.
  */
 export class Game {
   state: GameState;
-  params: Params;
   last: TickReport | null = null;
-  /** Entropy accumulated since load, for the ledger panel. */
-  session: EntropyLedger = emptyLedger();
   log: LogEntry[] = [];
   offline: OfflineResult | null = null;
+  /** Set when a modal beat should interrupt play. */
+  interrupt: 'landauer' | 'advance' | 'ending' | null = null;
 
-  readonly hEta = new Ring(HISTORY);
-  readonly hInfo = new Ring(HISTORY);
-  readonly hWork = new Ring(HISTORY);
-  readonly hTh = new Ring(HISTORY);
-  readonly hTc = new Ring(HISTORY);
+  readonly hS = new Ring(HISTORY);
+  readonly hGradient = new Ring(HISTORY);
+  readonly hBits = new Ring(HISTORY);
+  readonly hW = new Ring(HISTORY);
 
   private accumulator = 0;
-  private purgeRequested = false;
-  private lastFlags = { netNegative: false, spiral: false, forcedVent: false };
   private sampleAcc = 0;
+  private random = makeRandom(0x9e3779b9);
+  private lastFlags = { erasing: false, fusionDead: false, gradientDead: false };
 
   constructor(state?: GameState) {
     this.state = state ?? newGame();
-    this.params = deriveParams(this.state);
   }
 
   static fromStorage(storage: Storage, nowMs: number): Game {
@@ -85,165 +97,168 @@ export class Game {
     const g = new Game(loaded ?? undefined);
     if (loaded) {
       g.offline = catchUp(g.state, nowMs);
-      g.params = deriveParams(g.state);
-      if (g.offline) {
-        const mins = Math.round(g.offline.simulated / 60);
-        g.push(
-          `Catch-up: ${mins} min simulated, ${fmtJ(g.offline.workGained)} banked${g.offline.ranDry ? ', tank ran dry' : ''}.`,
-          g.offline.ranDry ? 'warn' : 'info',
-        );
-      }
     } else {
       g.state.lastSeen = nowMs;
-      g.push('Cold start. Ambient 288.15 K. Light the burner.', 'info');
+      g.push('The stars are lit. Two numbers will move from here.', 'info');
     }
     return g;
   }
 
-  /** Advance by real elapsed milliseconds, in whole fixed timesteps. */
+  get live(): Set<MechanicId> {
+    return liveMechanics(this.state);
+  }
+
+  /** Advance by real elapsed ms, in whole fixed timesteps. */
   step(realMs: number): number {
-    // A backgrounded tab can hand us an enormous delta; cap it rather than
-    // freezing the frame, and let offline catch-up handle long absences.
+    if (this.interrupt) return 0;
     this.accumulator += Math.min(realMs, 2000) / 1000;
     let n = 0;
     while (this.accumulator >= DT && n < 240) {
-      const purge = this.purgeRequested;
-      this.purgeRequested = false;
-      const report = tick(this.state, this.params, { dt: DT, purge });
-      this.last = report;
-      addLedger(this.session, report.ledger);
+      const r = tick(this.state, { dt: DT, random: this.random });
+      this.last = r;
       this.accumulator -= DT;
       n++;
-      this.watch(report);
+      this.watch(r);
       this.sampleAcc += DT;
-      if (this.sampleAcc >= 0.2) {
+      if (this.sampleAcc >= 0.25) {
         this.sampleAcc = 0;
-        this.hEta.push(report.eta);
-        this.hInfo.push(this.state.buffers.info);
-        this.hWork.push(report.wNet);
-        this.hTh.push(this.state.reservoirs.Th);
-        this.hTc.push(this.state.reservoirs.Tc);
+        this.hS.push(this.state.currencies.S);
+        this.hGradient.push(Math.max(0, this.state.reservoirs.Th - effectiveTc(this.state)));
+        this.hBits.push(this.state.demon.bits);
+        this.hW.push(this.state.currencies.W);
       }
     }
-    if (n > 0) updateAct(this.state);
+    if (n > 0 && this.state.progress.epoch === 4) {
+      const ending = resolveEnding(this.state);
+      if (ending && !this.state.curation.ending) {
+        this.state.curation.ending = ending;
+        this.interrupt = 'ending';
+      }
+    }
     return n;
   }
 
-  /** Legible-before-fatal: the panel says something the moment it turns. */
   private watch(r: TickReport): void {
     const f = r.flags;
-    if (f.netNegative && !this.lastFlags.netNegative) {
-      this.push('W_net has crossed zero. Parasitics now exceed gross output.', 'warn');
-    } else if (!f.netNegative && this.lastFlags.netNegative) {
-      this.push('W_net positive. Banking again.', 'good');
+    if (f.fusionDead && !this.lastFlags.fusionDead) {
+      this.push('Hydrogen exhausted. The hot reservoir will only fall from here.', 'loss');
     }
-    if (f.spiral && !this.lastFlags.spiral) {
-      this.push('SPIRAL — bank draining. Vent, or cut the parasitic channels.', 'alarm');
+    if (f.erasing && !this.lastFlags.erasing) {
+      this.push('Buffer full. The demon is erasing and restoring nothing.', 'warn');
     }
-    if (f.forcedVent && !this.lastFlags.forcedVent) {
-      this.push('INTEGRITY ZERO — forced vent. The hot reservoir is gone.', 'alarm');
+    if (f.gradientDead && !this.lastFlags.gradientDead) {
+      this.push('Gradient closed. There is no work in a uniform temperature.', 'loss');
     }
-    this.lastFlags = { netNegative: f.netNegative, spiral: f.spiral, forcedVent: f.forcedVent };
+    if (r.collision > 0) {
+      this.push(`Brown dwarf collision. ${r.collision.toExponential(2)} into the hot reservoir.`, 'gain');
+    }
+    if (this.state.demon.sawLandauer && !this.state.progress.seen.includes('landauer')) {
+      markSeen(this.state, 'landauer');
+      this.interrupt = 'landauer';
+    }
+    this.lastFlags = { erasing: f.erasing, fusionDead: f.fusionDead, gradientDead: f.gradientDead };
   }
 
   push(text: string, kind: LogEntry['kind'] = 'info'): void {
-    this.log.unshift({ t: this.state.run.elapsed, text, kind });
-    if (this.log.length > 60) this.log.length = 60;
+    this.log.unshift({ text, kind });
+    if (this.log.length > 40) this.log.length = 40;
   }
 
-  private refresh(): void {
-    this.params = deriveParams(this.state);
-  }
-
-  // ---- Player actions ---------------------------------------------------
+  // ---- Actions ----------------------------------------------------------
 
   buy(id: string): boolean {
-    const ok = buyUpgrade(this.state, id);
-    if (ok) {
-      this.refresh();
-      updateAct(this.state);
-    }
-    return ok;
+    return buy(this.state, id, this.live);
   }
 
-  buyNode(id: string): boolean {
-    const ok = buyNegentropy(this.state, id);
-    if (ok) this.refresh();
-    return ok;
+  buyOmega(id: string): boolean {
+    return buySpend(this.state, id);
   }
 
-  buyStructureNode(id: string): boolean {
-    const ok = buyStructure(this.state, id);
-    if (ok) this.refresh();
-    return ok;
+  get demonUnlocked(): boolean {
+    return this.state.demon.enabled || this.state.currencies.W >= DEMON_UNLOCK_WORK;
   }
 
-  vent(): void {
-    emergencyVent(this.state, this.params);
-    this.push('Emergency vent. Momentum gone, run intact.', 'warn');
+  get holeUnlocked(): boolean {
+    return this.state.hole.M > 0 || this.state.currencies.W >= HOLE_UNLOCK_WORK;
   }
 
-  purge(): void {
-    this.purgeRequested = true;
+  enableDemon(): boolean {
+    if (!this.live.has('demon') || this.state.demon.enabled) return false;
+    if (this.state.currencies.W < DEMON_UNLOCK_WORK) return false;
+    this.state.currencies.W -= DEMON_UNLOCK_WORK;
+    this.state.demon.enabled = true;
+    this.push('Demon online. It will restore gradient, and it will still lose.', 'info');
+    return true;
   }
 
-  doScram(): boolean {
-    const r = scram(this.state);
-    if (!r.available) {
-      this.push(r.reason, 'warn');
+  /** Bank a fraction of local entropy. Removed from S_loc, kept in S. */
+  depositFraction(f: number): number {
+    return deposit(this.state, this.state.currencies.S_loc * f);
+  }
+
+  /** Spend a fraction of Work growing the hole. */
+  feedFraction(f: number): number {
+    return feed(this.state, this.state.currencies.W * f);
+  }
+
+  advance(): boolean {
+    const p = previewAdvance(this.state);
+    if (!p.available) {
+      this.push(p.reason, 'warn');
       return false;
     }
-    this.refresh();
+    const gained = p.omegaGain;
+    const to = p.to!;
+    if (!advanceEpoch(this.state)) return false;
+    this.log = [];
+    this.push(`${EPOCHS[to].name} era. +${gained} Ω.`, 'info');
+    for (const m of EPOCHS[to].removes) this.push(`Deleted — ${MECHANIC_LABELS[m]}`, 'loss');
+    this.interrupt = null;
+    return true;
+  }
+
+  forgetArtifact(id: string): boolean {
+    const a = artifactById(id);
+    const ok = forget(this.state, id);
+    if (ok && a) this.push(`Forgotten — ${a.name}. ${a.cost}`, 'loss');
+    const ending = resolveEnding(this.state);
+    if (ending && !this.state.curation.ending) {
+      this.state.curation.ending = ending;
+      this.interrupt = 'ending';
+    }
+    return ok;
+  }
+
+  /** §7.2 — the kept artifact seeds the next universe. */
+  newUniverse(): void {
+    const ending = this.state.curation.ending;
+    const omegaKept = this.state.currencies.omega;
+    const universes = this.state.progress.universes + 1;
+    const fresh = newGame();
+    applySeed(fresh, ending, omegaKept);
+    fresh.progress.universes = universes;
+    fresh.lastSeen = this.state.lastSeen;
+    this.state = fresh;
+    this.last = null;
+    this.log = [];
+    this.interrupt = null;
+    this.offline = null;
     this.push(
-      `SCRAM. +${r.negentropy} Negentropy. Ambient is now ${this.state.reservoirs.Tamb.toFixed(2)} K — you did that.`,
-      'alarm',
+      ending ? `A new universe. Carried over: ${ending}.` : 'A new universe, carrying nothing.',
+      'info',
     );
-    markSeen(this.state, 'firstScram');
-    return true;
   }
 
-  doRecurrence(): boolean {
-    const r = recurrence(this.state);
-    if (!r.available) {
-      this.push(r.reason, 'warn');
-      return false;
-    }
-    this.refresh();
-    this.session = emptyLedger();
-    this.push(`RECURRENCE. +${r.structure} Structure. Ambient reset. Everything else is gone.`, 'alarm');
-    return true;
-  }
-
-  climb(): boolean {
-    const ok = climbSink(this.state);
-    if (ok) {
-      this.refresh();
-      this.push(`Sink tier raised. T_sink is now ${this.params.tSink.toFixed(2)} K.`, 'good');
-    }
-    return ok;
-  }
-
-  swap(id: FluidId): boolean {
-    const ok = swapFluid(this.state, id);
-    if (ok) {
-      this.refresh();
-      this.push(`Draining for changeover. ${Math.round(this.state.progress.changeover)} s of nothing.`, 'warn');
-    }
-    return ok;
+  dismiss(): void {
+    this.interrupt = null;
   }
 
   persist(storage: Storage, nowMs: number): void {
     save(this.state, nowMs, storage);
   }
-}
 
-function fmtJ(x: number): string {
-  const units = ['J', 'kJ', 'MJ', 'GJ', 'TJ', 'PJ'];
-  let i = 0;
-  let v = Math.abs(x);
-  while (v >= 1000 && i < units.length - 1) {
-    v /= 1000;
-    i++;
+  /** All artifacts, for the curation UI. */
+  get artifacts() {
+    return ARTIFACTS;
   }
-  return `${(x < 0 ? -v : v).toFixed(2)} ${units[i]}`;
 }
