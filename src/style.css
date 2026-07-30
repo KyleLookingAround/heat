@@ -1,0 +1,419 @@
+/*
+ * THE LAST GRADIENT — mobile first.
+ *
+ * §8: scientific instrument, not sci-fi. A thermodynamics lab bench. Engraved
+ * labels, hairline rules, monospace tabular numerals, paper-white ground giving
+ * way to black. No glow, no particles, no chrome, no rounded plastic. The only
+ * animation is the needle, the digits, and the palette going out.
+ *
+ * Layout is one column at every width; on wide screens it centres rather than
+ * spreading into columns, because the instrument reads as a single tall panel
+ * and a phone is the intended shape.
+ */
+
+:root {
+  --bg: #efe9dd;
+  --panel: #f7f3ea;
+  --ink: #241f18;
+  --ink-dim: #6b6255;
+  --ink-faint: #a49a89;
+  --accent: #8a5a12;
+  --rule: #c9bfab;
+  --warn: #9c3316;
+  --transition: 2200ms;
+
+  --mono: 'DM Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+  --sans: Inter, system-ui, -apple-system, 'Helvetica Neue', sans-serif;
+
+  --tap: 48px;
+  --gap: 10px;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html {
+  /* Stop iOS inflating text in landscape. */
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.45;
+  transition: background var(--transition) linear, color var(--transition) linear;
+  /* The page scrolls; nothing inside it does. */
+  overscroll-behavior-y: contain;
+  -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 0 12px calc(28px + env(safe-area-inset-bottom));
+}
+
+canvas.inst {
+  display: block;
+  width: 100%;
+  touch-action: pan-y;
+}
+
+/* ---- Masthead: the clock is the hero and it does not scroll away ------- */
+
+.masthead {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: var(--bg);
+  padding: calc(6px + env(safe-area-inset-top)) 0 4px;
+  transition: background var(--transition) linear;
+  border-bottom: 1px solid var(--rule);
+}
+
+.epoch-line {
+  font-size: 9px;
+  letter-spacing: 0.2em;
+  text-align: center;
+  color: var(--ink-faint);
+  padding: 2px 0 4px;
+  font-family: var(--mono);
+}
+
+/* ---- The two numbers -------------------------------------------------- */
+
+.headline {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--gap);
+  margin: 12px 0 6px;
+}
+
+.hl-k {
+  font-size: 9px;
+  letter-spacing: 0.18em;
+  color: var(--ink-faint);
+  font-weight: 600;
+}
+
+.hl-value {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 21px;
+  line-height: 1.2;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.hl-value.accent { color: var(--accent); }
+
+.hl-rate {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--ink-faint);
+  white-space: nowrap;
+}
+.hl-rate.accent { color: var(--accent); opacity: 0.8; }
+
+/* ---- Cards ------------------------------------------------------------ */
+
+.card {
+  border-top: 1px solid var(--rule);
+  padding: 12px 0 4px;
+  transition: border-color var(--transition) linear;
+}
+
+.card h2 {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  margin: 0 0 10px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+}
+
+.card-note {
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  text-transform: none;
+  color: var(--ink-faint);
+  text-align: right;
+}
+
+.card-body > * + * { margin-top: var(--gap); }
+
+.hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-dim);
+}
+
+/* ---- Readout rows ----------------------------------------------------- */
+
+.readouts { display: flex; flex-direction: column; }
+
+.ro {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--rule);
+  font-size: 13px;
+}
+.ro:last-child { border-bottom: 0; }
+.ro-k { color: var(--ink-dim); }
+.ro-v {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  text-align: right;
+  white-space: nowrap;
+}
+.ro-v.warn { color: var(--warn); }
+.ro-v.good { color: var(--accent); }
+
+/* ---- Sliders: the whole strip is the hit area -------------------------- */
+
+.slider { padding: 4px 0 2px; touch-action: none; }
+
+.slider-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 5px;
+}
+
+.slider-label {
+  font-size: 10px;
+  letter-spacing: 0.2em;
+  font-weight: 600;
+  color: var(--ink-dim);
+}
+
+.slider-readout {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 15px;
+  color: var(--ink);
+}
+
+.slider-track {
+  position: relative;
+  height: var(--tap);
+  border: 1px solid var(--rule);
+  background: transparent;
+  cursor: ew-resize;
+  overflow: hidden;
+}
+
+.slider-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--accent);
+  opacity: 0.22;
+  border-right: 2px solid var(--accent);
+}
+
+/* ---- Buttons ---------------------------------------------------------- */
+
+button {
+  font-family: var(--sans);
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--rule);
+  cursor: pointer;
+  transition: border-color 120ms, color 120ms, opacity 120ms;
+}
+button:disabled { cursor: default; }
+button:active:not(:disabled) { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+
+.buy,
+.forget {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 62px;
+  padding: 9px 11px;
+  text-align: left;
+  margin-bottom: 6px;
+}
+
+.buy-main { flex: 1; min-width: 0; }
+
+.buy-name {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.buy-blurb {
+  display: block;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--ink-dim);
+}
+
+.buy-right { text-align: right; flex: none; }
+
+.buy-cost {
+  display: block;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.buy-tier {
+  display: block;
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.1em;
+  color: var(--ink-faint);
+  white-space: nowrap;
+}
+
+.buy:disabled .buy-cost { color: var(--ink-faint); }
+.buy:disabled .buy-name { color: var(--ink-dim); }
+.buy.maxed { opacity: 0.5; }
+
+/* A forgotten artifact is genuinely gone from the interface (§7). */
+.forget.gone {
+  opacity: 0.28;
+  border-style: dashed;
+}
+.forget.gone .buy-name { text-decoration: line-through; }
+.forget.gone .buy-tier { color: var(--ink-faint); }
+
+.big {
+  display: block;
+  width: 100%;
+  min-height: 54px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  margin-top: 6px;
+}
+.big.danger { color: var(--warn); border-color: var(--warn); }
+.big.go { color: var(--accent); border-color: var(--accent); }
+.big:disabled { opacity: 0.4; }
+
+/* ---- Gate progress ---------------------------------------------------- */
+
+.gate {
+  height: 6px;
+  border: 1px solid var(--rule);
+  position: relative;
+  overflow: hidden;
+}
+.gate-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--accent);
+  transition: width 400ms linear;
+}
+
+/* ---- Log -------------------------------------------------------------- */
+
+.log {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--ink-dim);
+}
+.log > div { padding: 1px 0; }
+.log-warn { color: var(--warn); }
+.log-loss { color: var(--warn); opacity: 0.85; }
+.log-gain { color: var(--accent); }
+
+footer {
+  margin-top: 22px;
+  padding-top: 12px;
+  border-top: 1px solid var(--rule);
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--ink-faint);
+}
+footer p { margin: 0; }
+
+/* ---- Modals: the beats that stop play --------------------------------- */
+
+.modal {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: color-mix(in srgb, var(--bg) 92%, black);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 16px;
+  padding-bottom: calc(16px + env(safe-area-inset-bottom));
+  overflow-y: auto;
+}
+
+.modal-sheet {
+  width: 100%;
+  max-width: 480px;
+  background: var(--bg);
+  border: 1px solid var(--ink-dim);
+  padding: 20px 16px 16px;
+}
+
+.modal-title {
+  margin: 0 0 12px;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.modal-sheet[data-kind='landauer'] .modal-title,
+.modal-sheet[data-kind='advance'] .modal-title { color: var(--warn); }
+.modal-sheet[data-kind='ending'] .modal-title {
+  color: var(--accent);
+  font-size: 26px;
+  letter-spacing: 0.06em;
+}
+
+.modal-body { font-size: 14px; line-height: 1.6; color: var(--ink-dim); }
+.modal-body > * + * { margin-top: 10px; }
+.modal-body p { margin: 0; }
+.modal-lead { color: var(--ink) !important; font-size: 15px; }
+
+.losing { margin: 0; padding-left: 18px; }
+.losing li { margin: 4px 0; color: var(--warn); }
+
+.absence .ro-v { font-size: 15px; }
+.absence .ro-k { letter-spacing: 0.14em; font-size: 11px; }
+
+.modal-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+/* Landscape phones and up: let the clock and headline sit side by side. */
+@media (min-width: 640px) and (orientation: landscape) {
+  .headline { grid-template-columns: 1fr 1fr 1fr; }
+  .modal { align-items: center; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --transition: 0ms; }
+  .gate-fill { transition: none; }
+}

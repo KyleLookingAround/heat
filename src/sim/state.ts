@@ -128,6 +128,23 @@ export function markSeen(s: GameState, id: string): void {
   if (!s.progress.seen.includes(id)) s.progress.seen.push(id);
 }
 
+/**
+ * How far the clock has swept through this epoch, 0..1.
+ *
+ * Deliberately *not* the log-scale gate progress: log10(S)/log10(gate) reads
+ * 34% when you hold a millionth of the gate, which would fling the clock a
+ * third of the way across the era in the first few seconds. A power of the
+ * linear ratio starts at essentially zero, moves visibly throughout, and
+ * arrives exactly as the gate opens.
+ */
+export function clockSweep(s: GameState): number {
+  const to = nextEpoch(s.progress.epoch);
+  if (to === null) return 1;
+  const gate = EPOCHS[to].gate;
+  if (gate <= 0) return 1;
+  return Math.min(1, Math.pow(Math.max(0, s.currencies.S) / gate, 0.3));
+}
+
 /** Progress toward the next epoch's gate, 0..1, on a log scale. */
 export function gateProgress(s: GameState): number {
   const to = nextEpoch(s.progress.epoch);
