@@ -210,3 +210,10 @@ GitHub Actions builds, typechecks, runs the suite plus a 10⁷-tick audit, and
 publishes to Pages on push to `main`. Vite's `base` is `/heat/` to match the
 repository name; override with `BASE_PATH=/` for a custom domain, which is
 otherwise just a `CNAME` file in `public/`.
+
+**One-time setup:** Settings → Pages → Source must be set to **GitHub Actions**.
+Until it is, the `test` job passes and uploads its artifact but the `deploy` job
+fails in about two seconds without ever picking up a runner — the `github-pages`
+environment it targets does not exist yet, so the deployment is rejected before
+dispatch. "Deploy from a branch" is the wrong setting here; it ignores the
+workflow entirely.
