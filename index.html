@@ -1,19 +1,49 @@
 <!doctype html>
-<html lang="en">
+<html lang="en-GB">
   <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1" />
-    <meta name="theme-color" content="#efe9dd" />
-    <meta name="color-scheme" content="light dark" />
-    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Culvert — Stockport, the Mersey covered over</title>
     <meta
       name="description"
-      content="The Last Gradient — an incremental game about the heat death of the universe. Entropy rises forever. Available work falls forever. Only one of them is progress."
+      content="An incremental game about burying a river to build a town on top of it."
     />
-    <title>The Last Gradient</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Zilla+Slab:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <header class="masthead">
+        <div class="masthead__title">
+          <h1>Culvert</h1>
+          <p class="masthead__sub">
+            The Tame and the Goyt meet here and become the Mersey
+          </p>
+        </div>
+        <div class="masthead__speed" id="speed" role="group" aria-label="Simulation speed"></div>
+      </header>
+
+      <div class="ledger" id="ledger"></div>
+
+      <main class="stage">
+        <section class="section" aria-label="Cross-section of the town">
+          <canvas id="section"></canvas>
+          <p class="section__hint" id="hint">Choose a span to work on it.</p>
+        </section>
+        <aside class="inspector" id="inspector" aria-live="polite"></aside>
+      </main>
+
+      <section class="works" id="works" aria-label="Public works"></section>
+
+      <footer class="foot">
+        <div class="forecast" id="forecast" aria-label="Rain crossing the catchment"></div>
+        <ul class="log" id="log" aria-label="Record of events"></ul>
+      </footer>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
