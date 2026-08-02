@@ -213,7 +213,7 @@ function drawChannel(
   if (seg.cover === 'open') {
     drawOpenWater(ctx, g, seg, x, top, bed, opts);
   } else {
-    drawVault(ctx, g, seg, x, top, bed);
+    drawVault(ctx, g, x, top, bed);
   }
 }
 
@@ -291,7 +291,6 @@ function drawOpenWater(
 function drawVault(
   ctx: CanvasRenderingContext2D,
   g: Geometry,
-  seg: ObservedSegment,
   x: number,
   top: number,
   bed: number,
