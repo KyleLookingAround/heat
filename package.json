@@ -8,7 +8,9 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types src/test/sim.test.ts",
+    "test": "npm run test:sim && npm run test:render",
+    "test:sim": "node --experimental-strip-types src/test/sim.test.ts",
+    "test:render": "node --experimental-strip-types src/test/render.test.ts",
     "pacing": "node --experimental-strip-types src/test/pacing.ts"
   },
   "devDependencies": {
